@@ -1,0 +1,130 @@
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+import sr25519
+from eth_account import Account
+from eth_account.messages import encode_defunct
+from eth_keys.exceptions import BadSignature
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .config import EvmAddress, Settings, hotkey_public_key
+
+Purpose = Literal["attach_address", "list_addresses", "validator_weights"]
+CHALLENGE_LIFETIME_SECONDS = 300
+ZERO_ADDRESS = "0x" + "0" * 40
+
+
+class ChallengeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    purpose: Purpose
+    hotkey: Annotated[str, Field(pattern=r"^[1-9A-HJ-NP-Za-km-z]{48}$")]
+    evm_address: EvmAddress | None = None
+
+    @field_validator("hotkey")
+    @classmethod
+    def validate_hotkey(cls, hotkey: str) -> str:
+        hotkey_public_key(hotkey)
+        return hotkey
+
+    @model_validator(mode="after")
+    def validate_address_scope(self):
+        if self.purpose == "attach_address":
+            if self.evm_address is None or self.evm_address.lower() == ZERO_ADDRESS:
+                raise ValueError("A nonzero EVM address is required to attach a wallet")
+        elif self.evm_address is not None:
+            raise ValueError("Only attachment challenges accept an EVM address")
+        return self
+
+
+class ChallengeResponse(BaseModel):
+    challenge_id: UUID
+    expires_at: datetime
+    message: str
+
+
+class SignedChallenge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: UUID
+    hotkey_signature: Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{128}$")]
+
+
+class SignedAttachment(SignedChallenge):
+    evm_signature: Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{130}$")]
+
+
+def challenge_message(challenge) -> str:
+    return "\n".join((
+        "Confluxia authentication v1",
+        f"Audience: {challenge['audience']}",
+        f"Chain ID: {challenge['chain_id']}",
+        f"Action: {challenge['purpose']}",
+        f"Hotkey: {challenge['hotkey']}",
+        f"EVM address: {challenge['evm_address'] or '-'}",
+        f"Nonce: {challenge['id']}",
+        f"Expires at: {int(challenge['expires_at'].timestamp())}",
+    ))
+
+
+def require_validator(settings: Settings, hotkey: str) -> None:
+    if hotkey not in settings.validator_hotkeys:
+        raise HTTPException(403, "Validator access denied")
+
+
+async def issue_challenge(connection, settings: Settings, request: ChallengeRequest) -> ChallengeResponse:
+    if request.purpose == "validator_weights":
+        require_validator(settings, request.hotkey)
+    await connection.execute("DELETE FROM auth_challenges WHERE expires_at <= statement_timestamp()")
+    address = request.evm_address.lower() if request.evm_address else None
+    challenge = await connection.fetchrow(
+        """INSERT INTO auth_challenges (id, chain_id, hotkey, purpose, evm_address, audience, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, date_trunc('second', statement_timestamp()) + make_interval(secs => $7))
+           RETURNING *""",
+        uuid4(), settings.chain_id, request.hotkey, request.purpose, address,
+        settings.auth_audience, CHALLENGE_LIFETIME_SECONDS,
+    )
+    return ChallengeResponse(
+        challenge_id=challenge["id"], expires_at=challenge["expires_at"], message=challenge_message(challenge),
+    )
+
+
+async def consume_challenge(connection, settings: Settings, purpose: Purpose, proof: SignedChallenge):
+    challenge = await connection.fetchrow(
+        """SELECT * FROM auth_challenges
+           WHERE id = $1 AND chain_id = $2 AND purpose = $3 AND audience = $4
+             AND expires_at > statement_timestamp()""",
+        proof.challenge_id, settings.chain_id, purpose, settings.auth_audience,
+    )
+    if challenge is None:
+        raise HTTPException(401, "Invalid or expired challenge")
+
+    hotkey = challenge["hotkey"]
+    if purpose == "validator_weights":
+        require_validator(settings, hotkey)
+
+    message = challenge_message(challenge).encode("utf-8")
+    try:
+        valid = sr25519.verify(bytes.fromhex(proof.hotkey_signature[2:]), message, hotkey_public_key(hotkey))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(401, "Invalid hotkey signature")
+
+    if isinstance(proof, SignedAttachment):
+        try:
+            signer = Account.recover_message(encode_defunct(primitive=message), signature=proof.evm_signature)
+        except (BadSignature, ValueError):
+            raise HTTPException(401, "Invalid EVM signature") from None
+        if signer.lower() != challenge["evm_address"]:
+            raise HTTPException(401, "Invalid EVM signature")
+
+    consumed = await connection.fetchval(
+        "DELETE FROM auth_challenges WHERE id = $1 AND expires_at > statement_timestamp() RETURNING id",
+        proof.challenge_id,
+    )
+    if consumed is None:
+        raise HTTPException(401, "Invalid or expired challenge")
+    return challenge
