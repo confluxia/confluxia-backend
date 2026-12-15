@@ -27,6 +27,11 @@ class VolumeResponse(Snapshot):
     windows: dict[str, Volume]
 
 
+class PublicVolumeResponse(VolumeResponse):
+    indexed_from: IndexedBlock | None
+    pools: dict[str, dict[str, Volume]]
+
+
 class AttachedAddress(BaseModel):
     evm_address: str
     linked_at: datetime
@@ -88,13 +93,24 @@ async def snapshot(connection, chain_id: int) -> Snapshot:
     )
 
 
-async def public_volume(connection, state: Snapshot) -> VolumeResponse:
-    row = await connection.fetchrow(
-        f"""SELECT {VOLUME_SELECTS} FROM volume_events e
-            WHERE e.chain_id = $1 AND e.block_time <= $2""",
+async def public_volume(connection, state: Snapshot) -> PublicVolumeResponse:
+    oldest = await connection.fetchrow(
+        """SELECT number AS block_number, block_time FROM indexed_blocks
+           WHERE chain_id = $1 ORDER BY number LIMIT 1""", state.chain_id,
+    )
+    rows = await connection.fetch(
+        f"""SELECT l.contract_address, {VOLUME_SELECTS}
+            FROM volume_events e
+            JOIN contract_logs l USING (chain_id, tx_hash, log_index)
+            WHERE e.chain_id = $1 AND e.block_time <= $2
+            GROUP BY l.contract_address""",
         state.chain_id, state.as_of,
     )
-    return VolumeResponse(**state.model_dump(), windows=window_totals([row]))
+    return PublicVolumeResponse(
+        **state.model_dump(), windows=window_totals(rows),
+        indexed_from=IndexedBlock(**oldest) if oldest else None,
+        pools={row["contract_address"]: window_totals([row]) for row in rows},
+    )
 
 
 async def miner_volume(connection, state: Snapshot, hotkey: str) -> MinerVolumeResponse:

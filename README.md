@@ -4,21 +4,23 @@ FastAPI serves the API from PostgreSQL using `asyncpg`. An independent asynchron
 
 ## Run locally
 
-From `backend/`, copy `.env.example` to `.env`. Set `VALIDATOR_HOTKEYS` to a JSON array of authorized Bittensor SS58 hotkeys to enable validator access. The API starts at [localhost:8000/docs](http://localhost:8000/docs).
+Run `docker compose up -d --build` from the workspace root. The root Compose file runs PostgreSQL, Subtensor, the API, indexer and nginx. The nginx image includes the compiled frontend. Open [the frontend](http://localhost/) or [API documentation](http://localhost/api/docs). Prefix the API routes below with `/api` when accessing them through nginx.
 
-```sh
-docker compose up --build
-```
+The API and indexer load the same `backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet and the password file /etc/colfluxia/postgres-password must exist on this host. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
 
-For a native Python installation, use Python 3.12 and a running PostgreSQL database. Set `DATABASE_URL` in `.env`, then start the API and worker in separate terminals from `backend/`.
+## Testnet deployment
 
-```sh
-python -m pip install -r requirements.txt
-python -m uvicorn confluxia.api:create_app --factory
-python -m confluxia.indexer
-```
+Run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures from the sibling contracts repository. The active deployment includes five TAOConfluxia V3 pools, ConfluxiaFeeManager and the shared MiMCSponge and VerifierV2 dependencies. The legacy pools and MinerPool are excluded. Changing the deployment fingerprint requires a fresh index.
 
-The included deployment file tracks the five V2 trading pools, the fee pool, the verifier, and the hasher on testnet chain 945. Their start blocks come from the [frontend deployment config](../frontend/src/config/testnet.ts) and the [deployment journal](../contracts/ignition/deployments/chain-945/journal.jsonl). Set `RPC_URL` to an HTTP(S) or WS(S) EVM endpoint that serves historical blocks, receipts, and logs back to those heights. For another deployment, set `CHAIN_ID` and `CONTRACTS_FILE` and use a matching RPC endpoint. The worker rejects changes to the tracked contracts or their start blocks for an existing chain index to prevent gaps in historical coverage. Use a fresh index when changing that configuration.
+The worker uses the local Bittensor node through `http://nginx/rpc`. Both Ethereum and Substrate RPC methods must be enabled. On an empty database it searches for the earliest locally retained block at or after deployment and follows the Ethereum finalized tag. CONFIRMATIONS adds an optional delay after finality. Earlier pruned history is absent from totals. Keep the worker running. If an outage exceeds node retention, restore the missing history from an archive or start a fresh index. The worker will not silently skip a gap.
+
+## Activity feed
+
+`GET /v1/volume` returns aggregate windows and a pools map keyed by lowercase contract address. Each pool has the same time windows and decimal wei strings as the aggregate. Pools with no recorded volume are omitted. The indexed_from and indexed_through fields give the available block range.
+
+`GET /v1/index` reports chain_id and the inclusive indexed_from and indexed_through heights. `GET /v1/activity?limit=25` returns the newest transactions and their ordered events. Supply the returned next_cursor as cursor for older pages. Limit ranges from 1 to 100. Filter by sender or contract address. Contract matches direct calls, deployments and emitted logs.
+
+Each item identifies its source as ethereum or native. For native calls tx_hash and tx_index refer to the Substrate extrinsic, native_signer is the signing account and sender is the EVM source. The worker checks top-level EVM.call targets using the parent runtime metadata, matches System.Events by extrinsic index and reads EVM.Log and execution outcomes. Ethereum.transact is handled by the receipt path only. Native gas_used is unknown. Wrapped native calls such as Utility.batch and Proxy.proxy are outside direct-call coverage. Decoded integers and wei amounts are decimal strings. Hex calldata, topics and data are retained even if decoding fails. Feed data comes from public chain activity and does not include private wallet-to-hotkey associations.
 
 ## API
 
@@ -37,13 +39,13 @@ Send `challenge_id` and `hotkey_signature` to the action endpoint. Attachments a
 
 ## Indexing and volume
 
-The worker stores direct mined transactions, including reverted calls, and logs emitted by tracked contracts, including events emitted through intermediary contracts. Standard EVM JSON-RPC exposes mined blocks, receipts, and logs. Read-only RPC calls, pending transactions, and internal calls that emit no logs fall outside that coverage. The database stores transaction metadata and call selectors. Each batch commits atomically, and canonical-chain checks remove orphaned blocks and their transactions, logs, and volume after a reorg. [Ethereum JSON-RPC reference](https://ethereum.org/developers/docs/apis/json-rpc/).
+The worker stores direct mined transactions, including reverted calls, and logs emitted by tracked contracts, including events emitted through intermediary contracts. Standard EVM JSON-RPC exposes mined blocks, receipts, and logs. Read-only RPC calls, pending transactions, and internal calls that emit no logs fall outside that coverage. The database stores transaction metadata, calldata, selectors and decoded arguments. Each batch commits atomically, and canonical-chain checks remove orphaned blocks and their transactions, logs, and volume after a reorg. [Ethereum JSON-RPC reference](https://ethereum.org/developers/docs/apis/json-rpc/).
 
 Each successful deposit and withdrawal contributes its pool's gross denomination once. Totals include both legs. Deposits are attributed to the transaction sender, and withdrawals to the event's recipient. That attribution applies to indexed activity from before and after the address was attached. Amounts are decimal strings in EVM wei, with `10^18` wei per TAO.
 
 A miner's weight is their attached wallets' 24-hour volume divided by the 24-hour volume of all attached wallets. Miners with no activity receive zero weight. The validator response includes the hotkeys and dimensionless decimal weight strings. Validator eligibility is managed through `VALIDATOR_HOTKEYS`.
 
-Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default confirmation delay is 12 blocks. A new index reports `indexed_through: null` until its first batch commits.
+Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
 
 ## Verify
 

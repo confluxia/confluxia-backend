@@ -20,12 +20,12 @@ from confluxia.db import initialize_schema
 from confluxia.indexer import DEPOSIT, WITHDRAWAL, Indexer
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
-POOL = "0xa5b36c12a8fd24cea3b5398113ff6b4cc21a5365"
+POOL = "0xd65cf68d25d5885c74a016ab12eb3c1956437d7d"
 PROXY = "0x" + "02" * 20
 CHAIN_ID = 945
 DENOMINATION = 10**18
-FIRST_BLOCK = 8_646_600
-DEPOSIT_BLOCK = 8_646_608
+FIRST_BLOCK = 8_658_960
+DEPOSIT_BLOCK = 8_658_966
 TIP = DEPOSIT_BLOCK + 2
 
 
@@ -59,8 +59,13 @@ class SimulatedEvm:
             data = b"\x00" * 64
             if recipient:
                 data = b"\x00" * 12 + bytes.fromhex(recipient[2:]) + b"\x00" * 64
+            topics = [event]
+            if event == DEPOSIT:
+                leaf = sum(1 for r in self.receipts.values() for log in r["logs"] if log["topics"][0] == DEPOSIT)
+                topics.append(digest(leaf + 1))
+                data = digest(leaf) + digest(block["timestamp"])
             logs.append({
-                "address": POOL, "data": data, "topics": [event], "logIndex": tx_index,
+                "address": POOL, "data": data, "topics": topics, "logIndex": tx_index,
                 "blockNumber": number, "blockHash": block["hash"], "transactionHash": tx_hash, "removed": False,
             })
         self.receipts[tx_hash] = {
@@ -175,8 +180,25 @@ class BackendTest(unittest.TestCase):
         query_addresses = "/v1/miner/addresses/query"
         weights = "/v1/validators/weights"
         with TestClient(create_app(config)) as client:
+            path = f"/v1/pools/{POOL}/deposits"
+            self.assertEqual(client.get(path + "?start=1&limit=1").json(),
+                             [{"leafIndex": 1, "commitment": "0x" + digest(2).hex()}])
+            self.assertEqual(client.get(path + "?start=3").json(), [])
+            self.assertEqual(client.get(path + "?limit=2049").status_code, 422)
+            page = client.get("/v1/activity", params={"limit": 2, "contract": POOL}).json()
+            self.assertEqual(len(page["items"]), 2)
+            self.assertFalse(page["items"][0]["successful"])
+            self.assertEqual(page["items"][1]["events"][0]["name"], "Withdrawal")
+            second = client.get("/v1/activity", params={"cursor": page["next_cursor"]}).json()
+            self.assertEqual(len(second["items"]), 3)
+            self.assertIsNone(second["next_cursor"])
+            self.assertEqual(client.get("/v1/activity?cursor=bad").status_code, 422)
+            self.assertEqual(len(client.get("/v1/activity", params={"sender": bob.wallet.address})
+                                 .json()["items"]), 3)
             response = client.get("/v1/volume").json()
             self.assertEqual(response["indexed_through"]["block_number"], TIP)
+            self.assertEqual(response["indexed_from"]["block_number"], FIRST_BLOCK)
+            self.assertEqual(response["pools"][POOL], response["windows"])
             self.assertEqual(response["windows"]["1h"]["total_wei"], str(2 * DENOMINATION))
             self.assertEqual(response["windows"]["24h"]["total_wei"], str(3 * DENOMINATION))
             self.assertEqual(response["windows"]["all"]["total_wei"], str(4 * DENOMINATION))

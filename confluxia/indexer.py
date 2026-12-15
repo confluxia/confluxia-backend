@@ -9,6 +9,8 @@ from eth_utils import keccak, to_checksum_address
 from web3 import AsyncHTTPProvider, AsyncWeb3, WebSocketProvider
 from web3.exceptions import Web3RPCError
 
+from .abi import unpack
+from .native import NativeReader
 from .config import IndexerSettings, load_contracts
 from .db import initialize_schema
 
@@ -58,6 +60,7 @@ class Indexer:
         self.contracts, self.fingerprint = load_contracts(settings.contracts_file)
         self.first_block = min(contract.start_block for contract in self.contracts.values())
         self.chain_id = settings.chain_id
+        self.native = NativeReader(self.request, self.contracts)
         self.concurrency = asyncio.Semaphore(settings.rpc_concurrency)
 
     async def request(self, method, *args, **kwargs):
@@ -88,7 +91,8 @@ class Indexer:
         return left + right
 
     async def rewind(self, connection, eth, tip) -> None:
-        low, high = self.first_block, tip["number"] - 1
+        low = await connection.fetchval("SELECT min(number) FROM indexed_blocks WHERE chain_id=$1", self.chain_id)
+        high = tip["number"] - 1
         while low <= high:
             middle = (low + high) // 2
             stored = await connection.fetchval(
@@ -106,9 +110,26 @@ class Indexer:
         )
         logger.warning("Chain reorganized. Removed indexed blocks after %s", high)
 
-    async def index_batch(self, connection, eth, denominations, first, last, parent_hash) -> None:
+    async def receipts(self, eth, candidates):
+        # Keep only a bounded window of receipt tasks and payloads in memory.
+        width = self.settings.rpc_concurrency
+        for offset in range(0, len(candidates), width):
+            window = candidates[offset:offset + width]
+            async with asyncio.TaskGroup() as group:
+                requests = [
+                    group.create_task(self.request(eth.get_transaction_receipt, tx["hash"]))
+                    for _, tx, *_ in window
+                ]
+            for candidate, task in zip(window, requests, strict=True):
+                yield candidate, task.result()
+
+    async def index_batch(self, connection, eth, denominations, first, last, parent_hash, *, native=None) -> None:
         # Check both ends of the RPC reads against one contiguous chain before committing.
         async with asyncio.TaskGroup() as group:
+            native_requests = {
+                n: group.create_task(native.read(eth, n))
+                for n in range(first, last + 1) if native
+            }
             block_requests = [
                 group.create_task(self.request(eth.get_block, number, full_transactions=True))
                 for number in range(first, last + 1)
@@ -152,16 +173,34 @@ class Indexer:
             if log_transactions:
                 raise ChainChanged("EVM logs referenced transactions missing from the scanned blocks")
 
-        async with asyncio.TaskGroup() as group:
-            receipt_requests = [
-                group.create_task(self.request(eth.get_transaction_receipt, tx["hash"]))
-                for _, tx, _, _, _ in tx_candidates
-            ]
         tx_rows, log_rows, volume_rows = [], [], []
-        for (block, tx, destination, direct, expected_logs), request in zip(
-            tx_candidates, receipt_requests, strict=True,
-        ):
-            receipt = request.result()
+
+        def record(number, tx_hash, index, sender, destination, created, payload, value,
+                   successful, gas_used, events, direct, native_block=None, signer=None):
+            selector = payload[:4] if destination else b""
+            decoded = unpack(selector, payload[4:]) if direct else (None, None)
+            tx_rows.append((
+                self.chain_id, tx_hash, number, index, sender, destination, created, selector,
+                value, successful, gas_used, payload, *decoded, native_block, signer,
+            ))
+            for event in events:
+                address = event["address"].lower()
+                if address not in self.contracts or number < self.contracts[address].start_block:
+                    continue
+                topics = event["topics"]
+                decoded = unpack(bytes(topics[0]), bytes(event["data"]), topics[1:]) if topics else (None, None)
+                event_key = (self.chain_id, tx_hash, event["logIndex"])
+                log_rows.append((
+                    *event_key, address, [bytes(topic) for topic in event["topics"]], bytes(event["data"]), *decoded,
+                ))
+                if successful and address in denominations and (volume := volume_from_log(event, sender)):
+                    participant, is_deposit = volume
+                    volume_rows.append((
+                        *event_key, block_rows[number - first][3], participant, is_deposit, denominations[address],
+                    ))
+
+        async for candidate, receipt in self.receipts(eth, tx_candidates):
+            block, tx, destination, direct, expected_logs = candidate
             number = block["number"]
             tx_hash = bytes(tx["hash"])
             if receipt["blockHash"] != block["hash"] or receipt["transactionHash"] != tx_hash:
@@ -180,24 +219,16 @@ class Indexer:
             tracked_creation = deployment is not None and number == deployment.start_block
             if not (direct or events or tracked_creation):
                 continue
-            tx_rows.append((
-                self.chain_id, tx_hash, number, receipt["transactionIndex"], sender,
-                destination, created, bytes(tx["input"])[:4] if destination else b"",
-                tx["value"], successful, receipt["gasUsed"],
-            ))
-            for event in events:
-                address = event["address"].lower()
-                event_key = (self.chain_id, tx_hash, event["logIndex"])
-                log_rows.append((
-                    *event_key, address, [bytes(topic) for topic in event["topics"]], bytes(event["data"]),
-                ))
-                if successful and address in denominations and (volume := volume_from_log(event, sender)):
-                    participant, is_deposit = volume
-                    volume_rows.append((
-                        *event_key, block_rows[number - first][3], participant, is_deposit, denominations[address],
-                    ))
+            record(number, tx_hash, receipt["transactionIndex"], sender, destination, created,
+                   bytes(tx["input"]), tx["value"], successful, receipt["gasUsed"], events, direct)
 
-        if (await eth.get_block(last))["hash"] != parent_hash:
+        for number, task in native_requests.items():
+            for call in task.result():
+                record(number, call["hash"], call["index"], call["sender"], call["destination"],
+                       None, call["input"], call["value"], call["successful"], None, call["logs"],
+                       True, call["native_block"], call["signer"])
+
+        if (await self.request(eth.get_block, last))["hash"] != parent_hash:
             raise ChainChanged("EVM chain tip changed during indexing")
         async with connection.transaction():
             await connection.copy_records_to_table("indexed_blocks", records=block_rows)
@@ -225,7 +256,7 @@ class Indexer:
         denominations = {}
         for contract in self.contracts.values():
             if contract.trading_pool:
-                result = await eth.call({
+                result = await self.request(eth.call, {
                     "to": to_checksum_address(contract.address), "data": DENOMINATION_SELECTOR,
                 })
                 if len(result) != 32 or int.from_bytes(result, "big") == 0:
@@ -233,7 +264,7 @@ class Indexer:
                 denominations[contract.address] = int.from_bytes(result, "big")
 
         while True:
-            head = await eth.block_number
+            head = (await eth.get_block("finalized"))["number"]
             tip = await connection.fetchrow(
                 """SELECT number, hash FROM indexed_blocks
                    WHERE chain_id = $1 ORDER BY number DESC LIMIT 1""",
@@ -248,6 +279,8 @@ class Indexer:
                     continue
 
             first = self.first_block if tip is None else tip["number"] + 1
+            if tip is None and head >= first:
+                first = await self.available_start(eth, head)
             last = min(first + self.settings.batch_size - 1, head - self.settings.confirmations)
             if first > last:
                 await asyncio.sleep(self.settings.poll_seconds)
@@ -255,10 +288,25 @@ class Indexer:
 
             try:
                 parent_hash = tip["hash"] if tip else None
-                await self.index_batch(connection, eth, denominations, first, last, parent_hash)
+                await self.index_batch(connection, eth, denominations, first, last, parent_hash, native=self.native)
             except ChainChanged:
                 logger.info("Chain changed during remote reads. Retrying from the last committed block.")
                 await asyncio.sleep(self.settings.poll_seconds)
+
+    async def available_start(self, eth, head):
+        """Locate the first retained Substrate height after warp sync or pruning."""
+        low, high = self.first_block, head
+        while low < high:
+            middle = (low + high) // 2
+            reply = await self.request(eth.w3.provider.make_request, "chain_getBlockHash", [middle])
+            if "result" not in reply:
+                raise RuntimeError(f"Unable to check local history: {reply.get('error')}")
+            if reply["result"] is None:
+                low = middle + 1
+            else:
+                high = middle
+        logger.info("Starting from available finalized block %s", low)
+        return low
 
     async def run(self) -> None:
         retry_delay = 2
@@ -278,7 +326,9 @@ class Indexer:
                     retry_delay = self.settings.poll_seconds
             except IndexerConfigurationError:
                 raise
-            except Exception:
+            except Exception as error:
+                if "429" in str(error):
+                    retry_delay = 60
                 logger.exception("Indexer interrupted. Reconnecting in %s seconds", retry_delay)
             finally:
                 if connection is not None:

@@ -1,0 +1,420 @@
+{
+  "Deposit(bytes32,uint32,uint256)": [
+    "event",
+    [
+      [
+        "commitment",
+        true
+      ],
+      [
+        "leafIndex",
+        false
+      ],
+      [
+        "timestamp",
+        false
+      ]
+    ]
+  ],
+  "FIELD_SIZE()": [
+    "function",
+    []
+  ],
+  "FeeTreasuryUpdated(address,address)": [
+    "event",
+    [
+      [
+        "previousTreasury",
+        true
+      ],
+      [
+        "newTreasury",
+        true
+      ]
+    ]
+  ],
+  "MAX_WITHDRAWAL_FEE_BPS()": [
+    "function",
+    []
+  ],
+  "MiMCSponge(uint256,uint256)": [
+    "function",
+    [
+      [
+        "xL",
+        false
+      ],
+      [
+        "xR",
+        false
+      ]
+    ]
+  ],
+  "OwnershipTransferred(address,address)": [
+    "event",
+    [
+      [
+        "previousOwner",
+        true
+      ],
+      [
+        "newOwner",
+        true
+      ]
+    ]
+  ],
+  "ProtocolFeeAccrued(address,uint256)": [
+    "event",
+    [
+      [
+        "source",
+        true
+      ],
+      [
+        "amount",
+        false
+      ]
+    ]
+  ],
+  "ProtocolFeesClaimed(address,uint256)": [
+    "event",
+    [
+      [
+        "treasury",
+        true
+      ],
+      [
+        "amount",
+        false
+      ]
+    ]
+  ],
+  "ROOT_HISTORY_SIZE()": [
+    "function",
+    []
+  ],
+  "WITHDRAWAL_FEE_DELAY()": [
+    "function",
+    []
+  ],
+  "Withdrawal(address,bytes32,address,uint256)": [
+    "event",
+    [
+      [
+        "to",
+        false
+      ],
+      [
+        "nullifierHash",
+        false
+      ],
+      [
+        "relayer",
+        true
+      ],
+      [
+        "fee",
+        false
+      ]
+    ]
+  ],
+  "WithdrawalFeeUpdateCancelled(uint16,uint64)": [
+    "event",
+    [
+      [
+        "feeBps",
+        false
+      ],
+      [
+        "executeAfter",
+        false
+      ]
+    ]
+  ],
+  "WithdrawalFeeUpdateScheduled(uint16,uint64)": [
+    "event",
+    [
+      [
+        "feeBps",
+        false
+      ],
+      [
+        "executeAfter",
+        false
+      ]
+    ]
+  ],
+  "WithdrawalFeeUpdated(uint16,uint16)": [
+    "event",
+    [
+      [
+        "previousFeeBps",
+        false
+      ],
+      [
+        "newFeeBps",
+        false
+      ]
+    ]
+  ],
+  "ZERO_VALUE()": [
+    "function",
+    []
+  ],
+  "accrueProtocolFee()": [
+    "function",
+    []
+  ],
+  "accruedProtocolFees()": [
+    "function",
+    []
+  ],
+  "cancelWithdrawalFeeUpdate()": [
+    "function",
+    []
+  ],
+  "claimProtocolFees()": [
+    "function",
+    []
+  ],
+  "commitments(bytes32)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "currentRootIndex()": [
+    "function",
+    []
+  ],
+  "denomination()": [
+    "function",
+    []
+  ],
+  "deposit(bytes32)": [
+    "function",
+    [
+      [
+        "_commitment",
+        false
+      ]
+    ]
+  ],
+  "executeWithdrawalFeeUpdate()": [
+    "function",
+    []
+  ],
+  "feeManager()": [
+    "function",
+    []
+  ],
+  "feeTreasury()": [
+    "function",
+    []
+  ],
+  "filledSubtrees(uint256)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "getLastRoot()": [
+    "function",
+    []
+  ],
+  "hashLeftRight(address,bytes32,bytes32)": [
+    "function",
+    [
+      [
+        "_hasher",
+        false
+      ],
+      [
+        "_left",
+        false
+      ],
+      [
+        "_right",
+        false
+      ]
+    ]
+  ],
+  "hasher()": [
+    "function",
+    []
+  ],
+  "isKnownRoot(bytes32)": [
+    "function",
+    [
+      [
+        "_root",
+        false
+      ]
+    ]
+  ],
+  "isSpent(bytes32)": [
+    "function",
+    [
+      [
+        "_nullifierHash",
+        false
+      ]
+    ]
+  ],
+  "isSpentArray(bytes32[])": [
+    "function",
+    [
+      [
+        "_nullifierHashes",
+        false
+      ]
+    ]
+  ],
+  "levels()": [
+    "function",
+    []
+  ],
+  "minerPool()": [
+    "function",
+    []
+  ],
+  "nextIndex()": [
+    "function",
+    []
+  ],
+  "nullifierHashes(bytes32)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "owner()": [
+    "function",
+    []
+  ],
+  "pendingWithdrawalFeeUpdate()": [
+    "function",
+    []
+  ],
+  "protocolFee(uint256)": [
+    "function",
+    [
+      [
+        "_denomination",
+        false
+      ]
+    ]
+  ],
+  "renounceOwnership()": [
+    "function",
+    []
+  ],
+  "roots(uint256)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "scheduleWithdrawalFeeUpdate(uint16)": [
+    "function",
+    [
+      [
+        "_feeBps",
+        false
+      ]
+    ]
+  ],
+  "setFeeTreasury(address)": [
+    "function",
+    [
+      [
+        "_feeTreasury",
+        false
+      ]
+    ]
+  ],
+  "transferOwnership(address)": [
+    "function",
+    [
+      [
+        "newOwner",
+        false
+      ]
+    ]
+  ],
+  "verifier()": [
+    "function",
+    []
+  ],
+  "verifyProof(bytes,uint256[6])": [
+    "function",
+    [
+      [
+        "proof",
+        false
+      ],
+      [
+        "input",
+        false
+      ]
+    ]
+  ],
+  "withdraw(bytes,bytes32,bytes32,address,address,uint256,uint256)": [
+    "function",
+    [
+      [
+        "_proof",
+        false
+      ],
+      [
+        "_root",
+        false
+      ],
+      [
+        "_nullifierHash",
+        false
+      ],
+      [
+        "_recipient",
+        false
+      ],
+      [
+        "_relayer",
+        false
+      ],
+      [
+        "_fee",
+        false
+      ],
+      [
+        "_refund",
+        false
+      ]
+    ]
+  ],
+  "withdrawalFeeBps()": [
+    "function",
+    []
+  ],
+  "zeros(uint256)": [
+    "function",
+    [
+      [
+        "i",
+        false
+      ]
+    ]
+  ]
+}

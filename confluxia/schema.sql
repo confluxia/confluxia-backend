@@ -79,3 +79,24 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
 );
 
 CREATE INDEX IF NOT EXISTS auth_challenges_expiry_idx ON auth_challenges (expires_at);
+
+ALTER TABLE contract_transactions
+    ALTER COLUMN gas_used DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS calldata bytea,
+    ADD COLUMN IF NOT EXISTS method text,
+    ADD COLUMN IF NOT EXISTS arguments jsonb,
+    ADD COLUMN IF NOT EXISTS native_block_hash bytea,
+    ADD COLUMN IF NOT EXISTS native_signer text;
+ALTER TABLE contract_logs
+    ADD COLUMN IF NOT EXISTS event_name text,
+    ADD COLUMN IF NOT EXISTS arguments jsonb;
+
+CREATE INDEX IF NOT EXISTS activity_order ON contract_transactions
+    (chain_id, block_number DESC, tx_index DESC, tx_hash DESC);
+CREATE INDEX IF NOT EXISTS activity_sender ON contract_transactions
+    (chain_id, sender, block_number DESC, tx_index DESC, tx_hash DESC);
+CREATE INDEX IF NOT EXISTS activity_logs ON contract_logs (chain_id, contract_address, tx_hash);
+
+CREATE INDEX IF NOT EXISTS pool_deposit_leaf_idx
+    ON contract_logs (chain_id, contract_address, ((arguments->>'leafIndex')::integer))
+    WHERE event_name = 'Deposit';

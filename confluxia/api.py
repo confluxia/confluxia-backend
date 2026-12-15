@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import asyncpg
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Query
 
 from .auth import (
     ChallengeRequest,
@@ -12,12 +12,13 @@ from .auth import (
     consume_challenge,
     issue_challenge,
 )
-from .config import Settings
+from .activity import activity_page
+from .config import EvmAddress, Settings
 from .db import initialize_schema
 from .stats import (
     AttachedAddress,
     MinerVolumeResponse,
-    VolumeResponse,
+    PublicVolumeResponse,
     WeightsResponse,
     miner_volume,
     public_volume,
@@ -59,11 +60,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await connection.fetchval("SELECT 1")
         return {"status": "ok"}
 
+    @app.get("/v1/index")
+    async def coverage(
+        connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
+        config: Annotated[Settings, Depends(get_settings)],
+    ):
+        row = await connection.fetchrow(
+            """SELECT min(number) AS indexed_from, max(number) AS indexed_through
+               FROM indexed_blocks WHERE chain_id=$1""", config.chain_id,
+        )
+        return {"chain_id": config.chain_id, **row}
+
+    @app.get("/v1/pools/{address}/deposits")
+    async def deposits(
+        address: EvmAddress,
+        connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
+        config: Annotated[Settings, Depends(get_settings)],
+        start: Annotated[int, Query(ge=0, lt=2**20)] = 0,
+        limit: Annotated[int, Query(ge=1, le=2048)] = 2048,
+    ):
+        rows = await connection.fetch(
+            """SELECT (arguments->>'leafIndex')::integer AS "leafIndex",
+                      arguments->>'commitment' AS commitment
+               FROM contract_logs
+               WHERE chain_id=$1 AND contract_address=$2 AND event_name='Deposit'
+                 AND (arguments->>'leafIndex')::integer >= $3
+               ORDER BY (arguments->>'leafIndex')::integer LIMIT $4""",
+            config.chain_id, address.lower(), start, limit,
+        )
+        return [dict(row) for row in rows]
+
+    @app.get("/v1/activity")
+    async def activity(
+        connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
+        config: Annotated[Settings, Depends(get_settings)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        cursor: Annotated[str | None, Query(max_length=100)] = None,
+        contract: EvmAddress | None = None,
+        sender: EvmAddress | None = None,
+    ):
+        return await activity_page(connection, config.chain_id, limit, cursor, contract, sender)
+
     @app.get("/v1/volume")
     async def volume(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
-    ) -> VolumeResponse:
+    ) -> PublicVolumeResponse:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await public_volume(connection, await snapshot(connection, config.chain_id))
 

@@ -42,7 +42,7 @@ class IndexerSettings(BaseSettings):
     chain_id: int = Field(default=945, gt=0, lt=2**63)
     rpc_url: str = Field(pattern=r"^(https?|wss?)://\S+$")
     contracts_file: Path = Path("deployments/testnet.json")
-    confirmations: int = Field(default=12, ge=0)
+    confirmations: int = Field(default=0, ge=0)
     batch_size: int = Field(default=100, ge=1, le=2000)
     rpc_concurrency: int = Field(default=8, ge=1, le=64)
     poll_seconds: float = Field(default=6, gt=0)
