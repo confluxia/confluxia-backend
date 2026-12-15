@@ -110,6 +110,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await public_volume(connection, await snapshot(connection, config.chain_id), period)
 
+    @app.get("/v1/leaderboard")
+    async def leaderboard(
+        connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
+        config: Annotated[Settings, Depends(get_settings)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ):
+        rows = await connection.fetch(
+            """SELECT a.hotkey,
+                      sum(e.amount_wei) AS volume
+               FROM volume_events e JOIN miner_addresses a
+                 ON e.chain_id=a.chain_id AND e.participant=a.evm_address
+               WHERE e.chain_id=$1 AND e.block_time > statement_timestamp() - interval '24 hours'
+                 AND e.block_time <= statement_timestamp()
+               GROUP BY a.hotkey ORDER BY volume DESC, a.hotkey LIMIT $2""", config.chain_id, limit,
+        )
+        return {"chain_id": config.chain_id, "window": "24h", "items": [
+            {"hotkey": row["hotkey"], "volume_wei": str(int(row["volume"]))} for row in rows
+        ]}
+
     @app.post("/v1/auth/challenge")
     async def challenge(
         body: ChallengeRequest,

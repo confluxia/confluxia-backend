@@ -217,6 +217,15 @@ class BackendTest(unittest.TestCase):
             self.assertEqual(client.post(attachment, json=alice_proof).status_code, 200)
             self.assertEqual(client.post(attachment, json=alice_proof).status_code, 401)
             self.assertEqual(client.post(attachment, json=bob_proof).status_code, 200)
+            board = client.get("/v1/leaderboard").json()
+            self.assertEqual([int(row["volume_wei"]) for row in board["items"]], [2 * DENOMINATION, DENOMINATION])
+            self.assertEqual([row["hotkey"] for row in board["items"]], [alice.hotkey, bob.hotkey])
+            self.assertTrue(all(set(row) == {"hotkey", "volume_wei"} for row in board["items"]))
+            self.assertNotIn(alice.wallet.address.lower(), json.dumps(board).lower())
+            self.assertEqual(client.get("/v1/miner/addresses/query").status_code, 405)
+            self.assertEqual(client.post("/v1/miner/addresses/query", json={"hotkey": alice.hotkey}).status_code, 422)
+            self.assertNotIn(bob.wallet.address.lower(), json.dumps(board))
+            self.assertEqual(len(client.get("/v1/leaderboard?limit=1").json()["items"]), 1)
             duplicate_claim = Signer()
             duplicate_claim.wallet = alice.wallet
             self.assertEqual(
