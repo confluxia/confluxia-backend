@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 import asyncpg
 from fastapi import Depends, FastAPI, HTTPException, Request, Query
@@ -105,9 +105,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def volume(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
+        period: Literal["1h", "24h", "7d", "30d", "all"] = "24h",
     ) -> PublicVolumeResponse:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
-            return await public_volume(connection, await snapshot(connection, config.chain_id))
+            return await public_volume(connection, await snapshot(connection, config.chain_id), period)
 
     @app.post("/v1/auth/challenge")
     async def challenge(

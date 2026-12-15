@@ -197,6 +197,12 @@ class BackendTest(unittest.TestCase):
                                  .json()["items"]), 3)
             response = client.get("/v1/volume").json()
             self.assertEqual(response["indexed_through"]["block_number"], TIP)
+            self.assertEqual(len(response["series"]), 24)
+            self.assertEqual(sum(r["transactions"] for r in response["series"]), 3)
+            for period in ("1h", "24h", "7d", "30d", "all"):
+                data = client.get("/v1/volume", params={"period": period}).json()
+                for key in ("deposit_wei", "withdrawal_wei"):
+                    self.assertEqual(sum(int(r[key]) for r in data["series"]), int(data["windows"][period][key]))
             self.assertEqual(response["indexed_from"]["block_number"], FIRST_BLOCK)
             self.assertEqual(response["pools"][POOL], response["windows"])
             self.assertEqual(response["windows"]["1h"]["total_wei"], str(2 * DENOMINATION))

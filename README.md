@@ -55,3 +55,5 @@ The integration test exercises indexing, reorg recovery, signed requests, and wa
 python -m pip install -r requirements.txt httpx
 python -m unittest discover -s tests -v
 ```
+
+The optional period query parameter on `GET /v1/volume` selects 1h, 24h (default), 7d, 30d or all for the series field. Its 24 intervals cover the selected period within available indexed history. Each interval includes deposit and withdrawal amounts in wei and the number of distinct transactions with volume events.

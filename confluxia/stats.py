@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
 
 from pydantic import BaseModel
@@ -27,7 +27,16 @@ class VolumeResponse(Snapshot):
     windows: dict[str, Volume]
 
 
+class VolumeBucket(BaseModel):
+    start: datetime
+    end: datetime
+    deposit_wei: str
+    withdrawal_wei: str
+    transactions: int
+
+
 class PublicVolumeResponse(VolumeResponse):
+    series: list[VolumeBucket]
     indexed_from: IndexedBlock | None
     pools: dict[str, dict[str, Volume]]
 
@@ -93,7 +102,7 @@ async def snapshot(connection, chain_id: int) -> Snapshot:
     )
 
 
-async def public_volume(connection, state: Snapshot) -> PublicVolumeResponse:
+async def public_volume(connection, state: Snapshot, period: str = "24h") -> PublicVolumeResponse:
     oldest = await connection.fetchrow(
         """SELECT number AS block_number, block_time FROM indexed_blocks
            WHERE chain_id = $1 ORDER BY number LIMIT 1""", state.chain_id,
@@ -106,7 +115,33 @@ async def public_volume(connection, state: Snapshot) -> PublicVolumeResponse:
             GROUP BY l.contract_address""",
         state.chain_id, state.as_of,
     )
+    series = []
+    if oldest and oldest["block_time"] < state.as_of:
+        hours = {"1h": 1, "24h": 24, "7d": 168, "30d": 720}
+        start = oldest["block_time"]
+        if period in hours:
+            start = max(start, state.as_of - timedelta(hours=hours[period]))
+        size = (state.as_of - start) / 24
+        buckets = await connection.fetch(
+            """SELECT least(23, floor(extract(epoch FROM (block_time - $2::timestamptz))
+                      * 24 / extract(epoch FROM ($3::timestamptz - $2::timestamptz)))::int) AS bucket,
+                      coalesce(sum(amount_wei) FILTER (WHERE is_deposit),0) AS deposits,
+                      coalesce(sum(amount_wei) FILTER (WHERE NOT is_deposit),0) AS withdrawals,
+                      count(DISTINCT tx_hash) AS transactions
+               FROM volume_events WHERE chain_id=$1 AND block_time >= $2 AND (block_time > $2 OR $4::boolean) AND block_time <= $3
+               GROUP BY bucket""", state.chain_id, start, state.as_of, period == "all" or start > state.as_of - timedelta(hours=hours[period]),
+        )
+        grouped = {row["bucket"]: row for row in buckets}
+        for i in range(24):
+            row = grouped.get(i)
+            series.append(VolumeBucket(
+                start=start + size * i, end=start + size * (i + 1) if i < 23 else state.as_of,
+                deposit_wei=str(int(row["deposits"])) if row else "0",
+                withdrawal_wei=str(int(row["withdrawals"])) if row else "0",
+                transactions=row["transactions"] if row else 0,
+            ))
     return PublicVolumeResponse(
+        series=series,
         **state.model_dump(), windows=window_totals(rows),
         indexed_from=IndexedBlock(**oldest) if oldest else None,
         pools={row["contract_address"]: window_totals([row]) for row in rows},
