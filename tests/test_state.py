@@ -20,6 +20,7 @@ from confluxia.api import create_app
 from confluxia.config import IndexerSettings, Settings, hotkey_public_key, load_contracts
 from confluxia.db import initialize_schema
 from confluxia.indexer import Indexer
+from confluxia.rewards import allocate
 
 URL = os.getenv("TEST_DATABASE_URL")
 CHAIN, NETUID = 945, 727
@@ -30,13 +31,21 @@ GONE, HASH = "0x" + "0b" * 20, "0x" + "cd" * 32
 class Node:
     """Answers batched eth_calls by selector. A missing answer is a revert."""
 
-    def __init__(self, answers):
+    def __init__(self, answers, epoch=20, owner=b"\x05" * 32):
         self.requests = 0
+        self.epoch, self.owner = epoch.to_bytes(8, "little"), owner
         self.answers = {}
         for signature, value in answers.items():
             end = signature.index(")") + 1
             self.answers[keccak(text=signature[:end])[:4].hex()] = signature[end + 1:-1].split(","), value
-        self.w3 = SimpleNamespace(provider=SimpleNamespace(make_batch_request=self.batch))
+        self.w3 = SimpleNamespace(provider=SimpleNamespace(make_batch_request=self.batch, make_request=self.storage))
+
+    async def storage(self, method, params):
+        if method == "chain_getBlockHash":
+            return {"result": HASH}
+        value = self.epoch if params[0].startswith(state.LAST_EPOCH_BLOCK) else self.owner
+        assert params[0].endswith("d702") and params[1] == HASH
+        return {"result": value and "0x" + value.hex()}
 
     async def batch(self, items):
         self.requests += 1
@@ -103,6 +112,8 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             "getFreeBalance(bytes32)(uint256)": 10**9, "getAlphaPrice(uint16)(uint256)": 10**15,
             "getMovingAlphaPrice(uint16)(uint256)": 0, "getTaoInPool(uint16)(uint64)": 1,
             "getAlphaInPool(uint16)(uint64)": 2, "getAlphaOutPool(uint16)(uint64)": 3,
+            "getAlphaOutEmission(uint16)(uint256)": 10**9,
+            "getSubnetEmissionWeights(uint16)(uint64[],bool)": ([0, 0, 0, 0, (2**64 - 1) // 2], False),
             "getUidCount(uint16)(uint16)": 2, "getMinAllowedWeights(uint16)(uint16)": 1,
             "getHotkey(uint16,uint16)(bytes32)": lambda data: hotkeys[int(data[64:], 16)],
             "getColdkey(uint16,uint16)(bytes32)": b"\x05" * 32,
@@ -190,12 +201,13 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((stranger["neuron"], stranger["operators"]), (None, []))
 
     async def test_failures_do_not_overstate_collateral(self):
-        failing = {k: v for k, v in self.answers.items() if not k.startswith(("capacity", "balance"))}
+        failing = {k: v for k, v in self.answers.items() if not k.startswith(("capacity", "balance", "surplusTao"))}
         await self.refresh(Node({**failing, "getUid(uint16,bytes32)(bool,uint16)": (False, 0)}))
         row = await self.db.fetchrow("SELECT * FROM operator_state")
         self.assertEqual((int(row["capacity_wei"]), row["uid"]), (0, None))
         manager = json.loads(await self.db.fetchval("SELECT data FROM chain_state WHERE name='manager'"))
         self.assertTrue(manager["custody_lost"])
+        self.assertEqual(manager["surplus_wei"], "0")
         # A required value that cannot be read leaves the previous state untouched.
         with self.assertRaises(state.CallFailed):
             await self.refresh(Node({k: v for k, v in self.answers.items() if not k.startswith("totalShares")}), 3)
@@ -250,12 +262,19 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
                    VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 1, 'finalized', $2, now())""",
                 uuid4(), tx, MANAGER, self.operator, self.miner.hotkey, POOL, recipient)
 
+        await self.pay(20, ADMIN, 0)  # The epoch's block.
+        # Later activity belongs to the next epoch, but a miner already sees it in its own report.
+        await self.pay(21, wallet, 5000, age="0 hours", Deposit={"leafIndex": "9"})
+
         async def scores(alpha_rao, **options):
-            await self.refresh(Node({**self.answers, "alpha(address)(uint256)": alpha_rao}), 30)
+            await self.db.execute("DELETE FROM epoch_weights")
+            node = Node({**self.answers, "alpha(address)(uint256)": alpha_rao}, owner=hotkey_public_key(self.validator.hotkey))
+            await self.refresh(node, 30)
             with self.client(validator_hotkeys={self.validator.hotkey}, **options) as client:
-                response = client.post("/v1/validators/scores", json=self.validator.proof(client, "validator_weights"))
+                response = client.post("/v1/validators/weights", json=self.validator.proof(client, "validator_weights"))
                 mine = client.post("/v1/miner/status", json=self.miner.proof(client, "miner_status")).json()
-            rows = {row["hotkey"]: row for row in response.json()["items"]}
+            self.assertEqual(response.json()["epoch_block"], 20)
+            rows = {row["hotkey"]: row for row in response.json()["scores"]}
             self.assertEqual(mine["reward_24h"], {k: v for k, v in rows[self.miner.hotkey].items() if k != "hotkey"})
             return rows
 
@@ -273,6 +292,41 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[self.miner.hotkey]["relay_reward_wei"], "6000")
         await self.db.execute("UPDATE relay_operators SET paused=true")
         self.assertEqual((await scores(10**18))[self.miner.hotkey]["relay_reward_wei"], "0")
+
+    async def test_epoch_weights(self):
+        await self.pay(10, self.operator, 9 * 10**17, Deposit={"leafIndex": "7"})
+        owner = hotkey_public_key(self.validator.hotkey)
+
+        async def weights(node, block=30):
+            await self.refresh(node, block)
+            with self.client(validator_hotkeys={self.validator.hotkey}) as client:
+                return client.post("/v1/validators/weights", json=self.validator.proof(client, "validator_weights"))
+
+        with self.assertLogs("confluxia.state", "ERROR"):
+            self.assertEqual((await weights(Node(self.answers, owner=None))).status_code, 503)
+        # The epoch's block must be indexed, or every miner would look idle.
+        self.assertEqual((await weights(Node(self.answers, owner=owner))).status_code, 503)
+        await self.pay(20, ADMIN, 0)
+        first = (await weights(Node(self.answers, owner=owner))).json()
+        # One alpha per block at 0.001 TAO is 7.2 TAO a day. Miners get half, and this one is owed 1.08 TAO.
+        self.assertAlmostEqual(int(first["miner_emission_24h_wei"]) / 10**18, 3.6)
+        found = {row["hotkey"]: row["weight"] for row in first["weights"]}
+        self.assertEqual(found.keys(), {self.miner.hotkey, self.validator.hotkey})
+        self.assertAlmostEqual(found[self.miner.hotkey], 0.3)
+        self.assertAlmostEqual(found[self.validator.hotkey], 0.7)
+        # A finished epoch never changes, even if prices do. The next one is calculated again.
+        cheap = {**self.answers, "getAlphaPrice(uint16)(uint256)": 10**14}
+        self.assertEqual((await weights(Node(cheap, owner=owner), 31)).json(), first)
+        await self.pay(40, ADMIN, 0)
+        later = (await weights(Node(cheap, epoch=40, owner=owner), 41)).json()
+        self.assertEqual([(r["hotkey"], r["weight"]) for r in later["weights"]], [(self.miner.hotkey, 1)])
+
+    def test_allocation(self):
+        registered = {"owner", "a", "b"}
+        self.assertEqual(allocate({"a": 20, "b": 5, "gone": 70}, registered, "owner", 100), {"a": 0.2, "b": 0.05, "owner": 0.75})
+        self.assertEqual(allocate({}, registered, "owner", 100), {"owner": 1})
+        self.assertEqual(allocate({"a": 300, "b": 100}, registered, "owner", 100), {"a": 0.75, "b": 0.25})
+        self.assertEqual(allocate({"owner": 10}, registered, "owner", 100), {"owner": 1})
 
     async def test_validator_permit_access(self):
         await self.refresh(Node(self.answers))

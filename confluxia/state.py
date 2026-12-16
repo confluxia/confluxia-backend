@@ -37,7 +37,6 @@ MANAGER_FIELDS = {
     "settlement_unit": "settlementUnit()(uint256)",
     "treasury": "feeTreasury()(address)",
     "accrued_fees_wei": "accruedProtocolFees()(uint256)",
-    "surplus_wei": "surplusTao()(uint256)",
     "total_shares": "totalShares()(uint256)",
     "recorded_custody_rao": "recordedCustody()(uint256)",
     "exit_delay": "exitDelay()(uint64)",
@@ -65,7 +64,13 @@ PRICE_FIELDS = {
     "tao_in_pool_rao": "getTaoInPool(uint16)(uint64)",
     "alpha_in_pool_rao": "getAlphaInPool(uint16)(uint64)",
     "alpha_out_pool_rao": "getAlphaOutPool(uint16)(uint64)",
+    "alpha_out_emission_rao": "getAlphaOutEmission(uint16)(uint256)",
 }
+# Storage prefixes of SubtensorModule.LastEpochBlock and SubtensorModule.SubnetOwnerHotkey.
+# No precompile exposes them. The key ends with the netuid as a little-endian u16.
+LAST_EPOCH_BLOCK = "0x658faa385070e074c85bf6b568cf055590010c37124c14146041452f9ffba0df"
+OWNER_HOTKEY = "0x658faa385070e074c85bf6b568cf055568b7553499633fe05caf4d8a51aefe5c"
+BLOCKS_PER_DAY = 7200
 SUBNET_FIELDS = {
     "min_allowed_weights": "getMinAllowedWeights(uint16)(uint16)",
     "max_weight_limit": "getMaxWeightLimit(uint16)(uint16)",
@@ -153,6 +158,15 @@ def amounts(row: dict) -> dict:
     }
 
 
+def miner_emission(alpha_rao_per_block, alpha_price_wei, split) -> int | None:
+    """Value of the alpha that the subnet pays to miners in 24 hours."""
+    if None in (alpha_rao_per_block, alpha_price_wei, split):
+        return None
+    # Shares of [burn, recycle, owner, validator, miner] as fractions of 2**64 - 1.
+    share = split[0][4]
+    return alpha_rao_per_block * BLOCKS_PER_DAY * alpha_price_wei * share // (10**9 * (2**64 - 1))
+
+
 class StateReader:
     def __init__(self, request, contracts, chain_id, netuid, metagraph_blocks):
         self.request = request
@@ -184,12 +198,15 @@ class StateReader:
             pool_calls[address]["balance"] = calls.add(
                 BALANCE, "getFreeBalance(bytes32)(uint256)", native_account(address), optional=True)
         prices = calls.group(ALPHA, PRICE_FIELDS, self.netuid, optional=True)
+        split = calls.add(SUBNET, "getSubnetEmissionWeights(uint16)(uint64[],bool)", self.netuid, optional=True)
 
         manager = operators = None
         operator_calls = []
         if self.manager:
             manager = calls.group(self.manager, MANAGER_FIELDS)
             custody = calls.add(self.manager, "balance()(uint256)", optional=True)
+            # The first manager reverts here while it holds only fees, because the chain hides 500 rao of its balance.
+            surplus = calls.add(self.manager, "surplusTao()(uint256)", optional=True)
             roles = [calls.add(self.manager, "getRoleMembers(bytes32)(address[])", role)
                      for role in (ADMIN_ROLE, FREEZER_ROLE)]
             operators = await self.operators(connection)
@@ -215,7 +232,10 @@ class StateReader:
         def take(group):
             return {name: result[key] for name, key in group.items()}
 
-        states = {"pools": {}, "subnet": amounts({"netuid": self.netuid, **take(prices)})}
+        market = take(prices)
+        market["miner_emission_24h_wei"] = miner_emission(
+            market["alpha_out_emission_rao"], market["alpha_price_wei"], result[split])
+        states = {"pools": {}, "subnet": amounts({"netuid": self.netuid, **market, **await self.epoch(eth, block)})}
         for address, group in pool_calls.items():
             row = take(group)
             balance = row.pop("balance")
@@ -225,7 +245,8 @@ class StateReader:
 
         positions = []
         if self.manager:
-            states["manager"] = self.manager_state(take(manager), result[custody], *(result[r] for r in roles))
+            states["manager"] = self.manager_state(
+                {**take(manager), "surplus_wei": result[surplus] or 0}, result[custody], *(result[r] for r in roles))
             for address, group in operator_calls:
                 row = take(group)
                 registered, uid = row.get("neuron") or (False, None)
@@ -246,6 +267,21 @@ class StateReader:
             )
             await connection.execute("DELETE FROM operator_state WHERE chain_id=$1", self.chain_id)
             await connection.copy_records_to_table("operator_state", records=positions)
+
+    async def epoch(self, eth, block) -> dict:
+        """Block of the subnet's latest epoch and the hotkey of its owner. Only validator weights need them."""
+        suffix = self.netuid.to_bytes(2, "little").hex()
+        try:
+            request = eth.w3.provider.make_request
+            block_hash = (await self.request(request, "chain_getBlockHash", [block]))["result"]
+            last, owner = [
+                bytes.fromhex((await self.request(request, "state_getStorage", [key + suffix, block_hash]))["result"][2:])
+                for key in (LAST_EPOCH_BLOCK, OWNER_HOTKEY)
+            ]
+            return {"last_epoch_block": int.from_bytes(last, "little"), "owner_hotkey": ss58(owner)}
+        except Exception:
+            logger.exception("Could not read the subnet epoch at block %s", block)
+            return {"last_epoch_block": None, "owner_hotkey": None}
 
     def manager_state(self, row, custody, admins, freezers):
         held, expected = custody or 0, row["recorded_custody_rao"]

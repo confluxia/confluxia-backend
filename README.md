@@ -34,7 +34,7 @@ Each response gives the `block_number` and `block_time` it describes. Relay endp
 | `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
 | `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
 | `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings, recent jobs and traffic volume |
-| `POST /v1/validators/scores` | Validator hotkey signature (`validator_weights`) | TAO owed to each miner for the last 24 hours, by role. See [Rewards](#rewards) |
+| `POST /v1/validators/weights` | Validator hotkey signature (`validator_weights`) | Weights by hotkey for the latest finished epoch, and the amounts behind them. See [Rewards](#rewards) |
 
 Fields ending in `_wei`, `_rao` and `_shares` are decimal strings. Public responses never link a hotkey to an operator address.
 
@@ -70,14 +70,16 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 ## Rewards
 
-`POST /v1/validators/scores` reports what each miner is owed for the last 24 hours in TAO:
+`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. They pay what each miner is owed, in TAO, for the 24 hours that end at the epoch's block:
 
 - **Traffic:** `(protocol fees + gas) * TRAFFIC_REWARD_PERCENT`. Gas counts for direct pool deposits and withdrawals sent by linked wallets. A protocol fee belongs to the withdrawal's recipient.
 - **Relaying:** `gas of finalized relays * RELAY_REWARD_PERCENT * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is the operator's alpha at the current spot price. Frozen, paused or unregistered operators and relays to the miner's own linked wallets earn nothing.
 
 Both percentages default to 120 and the full stake to 100 TAO. Gas counts at the block's base fee, so paying a higher gas price earns nothing extra. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
 
-`confluxia weights` in the miner CLI divides these amounts by the subnet's actual miner emission. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it.
+A weight is the amount owed divided by the subnet's miner emission over 24 hours. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it. If emission is too small, every miner gets the same fraction. Each epoch therefore pays a part of the last 24 hours, and a cost is repaid over the following day.
+
+The endpoint answers 503 while the index is behind, or if the epoch, owner or miner emission cannot be read. The [validator](../validator/README.md) commits the weights.
 
 Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
 

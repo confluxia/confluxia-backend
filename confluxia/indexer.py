@@ -348,7 +348,7 @@ class Indexer:
             ):
                 raise SystemExit("Stop the running indexer first")
             async with connection.transaction():
-                for table in ("indexed_blocks", "chain_state", "operator_state", "indexed_chains"):
+                for table in ("indexed_blocks", "chain_state", "operator_state", "epoch_weights", "indexed_chains"):
                     await connection.execute(f"DELETE FROM {table} WHERE chain_id=$1", self.chain_id)
         finally:
             await connection.close()

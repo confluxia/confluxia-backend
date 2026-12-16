@@ -171,3 +171,12 @@ CREATE INDEX IF NOT EXISTS contract_logs_operator ON contract_logs (chain_id, (a
     WHERE arguments ? 'operator';
 -- Gas used at the block's base fee. Unknown for native EVM calls.
 ALTER TABLE contract_transactions ADD COLUMN IF NOT EXISTS gas_cost_wei numeric(78,0);
+-- Weights already handed to validators. Each epoch is calculated once so that all of them agree.
+CREATE TABLE IF NOT EXISTS epoch_weights (
+    chain_id bigint NOT NULL,
+    netuid integer NOT NULL,
+    epoch_block bigint NOT NULL,
+    data jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, netuid, epoch_block)
+);
