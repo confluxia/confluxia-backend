@@ -106,7 +106,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             "getRoleMembers(bytes32)(address[])": lambda data: ([] if int(data, 16) else [ADMIN],),
             "shares(address)(uint256)": 1000, "unlockAt(address)(uint256)": 0, "frozen(address)(bytes32)": bytes(32),
             "frozenAt(address)(uint256)": 0, "alpha(address)(uint256)": 100, "capacity(address)(uint256)": 10**19,
-            "getUid(uint16,bytes32)(bool,uint16)": (True, 0),
+            "claimableTao(address)(uint256)": 7 * 10**9 + 5, "getUid(uint16,bytes32)(bool,uint16)": (True, 0),
             "feeManager()(address)": MANAGER, "denomination()(uint256)": 10**18, "levels()(uint32)": 20,
             "nextIndex()(uint32)": 2, "getLastRoot()(bytes32)": b"\x0f" * 32, "ZERO_VALUE()(uint256)": 2**250,
             "getFreeBalance(bytes32)(uint256)": 10**9, "getAlphaPrice(uint16)(uint256)": 10**15,
@@ -165,6 +165,8 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((manager["admins"], manager["freezers"]), ([ADMIN], []))
             self.assertEqual(manager["delegate"], self.validator.hotkey)
             self.assertFalse(manager["custody_lost"])
+            # The first deployed manager has neither getter.
+            self.assertEqual((manager["winding_down"], manager["subnet_replaced"]), (None, None))
             relayers = client.get("/v1/relayers").json()
             self.assertEqual([r["operator"] for r in relayers["items"]], [self.operator])
             # The wallet link is private, and a UID would reveal it.
@@ -173,6 +175,8 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({k: relayers["items"][0][k] for k in ("relays", "fees_wei", "relays_24h", "online")},
                              {"relays": 1, "fees_wei": str(5 * 10**14), "relays_24h": 1, "online": False})
             self.assertEqual(client.get("/v1/relayers/" + self.operator).json()["capacity_wei"], str(10**19))
+            # Whole rao only, like the payment.
+            self.assertEqual(relayers["items"][0]["claimable_tao_wei"], str(7 * 10**9))
             self.assertEqual(client.get("/v1/relayers/" + GONE).status_code, 404)
             subnet = client.get("/v1/subnet").json()
             self.assertEqual([n["hotkey"] for n in subnet["neurons"]], [self.miner.hotkey, self.validator.hotkey])
@@ -212,6 +216,14 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(state.CallFailed):
             await self.refresh(Node({k: v for k, v in self.answers.items() if not k.startswith("totalShares")}), 3)
         self.assertEqual(await self.db.fetchval("SELECT max(block_number) FROM chain_state"), 2)
+
+    async def test_replaced_subnet(self):
+        for current, replaced in ((50, False), (90, True), (None, None)):
+            await self.refresh(Node({
+                **self.answers, "windingDown()(bool)": False, "subnetRegisteredAt()(uint64)": 50,
+                "getNetworkRegistrationBlock(uint16)(uint64)": current}))
+            manager = json.loads(await self.db.fetchval("SELECT data FROM chain_state WHERE name='manager'"))
+            self.assertEqual((manager["winding_down"], manager["subnet_replaced"]), (False, replaced))
 
     async def test_metagraph_interval_and_missing_stakes(self):
         node = Node(self.answers)

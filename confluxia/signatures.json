@@ -3,6 +3,112 @@
     "function",
     []
   ],
+  "AdminChanged(address,address)": [
+    "event",
+    [
+      [
+        "previousAdmin",
+        false
+      ],
+      [
+        "newAdmin",
+        false
+      ]
+    ]
+  ],
+  "CANCELLER_ROLE()": [
+    "function",
+    []
+  ],
+  "CallExecuted(bytes32,uint256,address,uint256,bytes)": [
+    "event",
+    [
+      [
+        "id",
+        true
+      ],
+      [
+        "index",
+        true
+      ],
+      [
+        "target",
+        false
+      ],
+      [
+        "value",
+        false
+      ],
+      [
+        "data",
+        false
+      ]
+    ]
+  ],
+  "CallSalt(bytes32,bytes32)": [
+    "event",
+    [
+      [
+        "id",
+        true
+      ],
+      [
+        "salt",
+        false
+      ]
+    ]
+  ],
+  "CallScheduled(bytes32,uint256,address,uint256,bytes,bytes32,uint256)": [
+    "event",
+    [
+      [
+        "id",
+        true
+      ],
+      [
+        "index",
+        true
+      ],
+      [
+        "target",
+        false
+      ],
+      [
+        "value",
+        false
+      ],
+      [
+        "data",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "delay",
+        false
+      ]
+    ]
+  ],
+  "Cancelled(bytes32)": [
+    "event",
+    [
+      [
+        "id",
+        true
+      ]
+    ]
+  ],
+  "CustodySynced(uint256)": [
+    "event",
+    [
+      [
+        "amount",
+        false
+      ]
+    ]
+  ],
   "DEFAULT_ADMIN_ROLE()": [
     "function",
     []
@@ -60,6 +166,10 @@
     ]
   ],
   "EXECUTION_WINDOW()": [
+    "function",
+    []
+  ],
+  "EXECUTOR_ROLE()": [
     "function",
     []
   ],
@@ -153,7 +263,20 @@
       ]
     ]
   ],
+  "Initialized(uint64)": [
+    "event",
+    [
+      [
+        "version",
+        false
+      ]
+    ]
+  ],
   "MAX_FREEZE()": [
+    "function",
+    []
+  ],
+  "MAX_PROTOCOL_FEE_BPS()": [
     "function",
     []
   ],
@@ -174,7 +297,24 @@
       ]
     ]
   ],
+  "MinDelayChange(uint256,uint256)": [
+    "event",
+    [
+      [
+        "oldDuration",
+        false
+      ],
+      [
+        "newDuration",
+        false
+      ]
+    ]
+  ],
   "NETUID()": [
+    "function",
+    []
+  ],
+  "PROPOSER_ROLE()": [
     "function",
     []
   ],
@@ -185,6 +325,15 @@
         "source",
         true
       ],
+      [
+        "amount",
+        false
+      ]
+    ]
+  ],
+  "ProtocolFeeSkipped(uint256)": [
+    "event",
+    [
       [
         "amount",
         false
@@ -306,8 +455,21 @@
       ]
     ]
   ],
+  "Upgraded(address)": [
+    "event",
+    [
+      [
+        "implementation",
+        true
+      ]
+    ]
+  ],
   "WITHDRAWAL_FEE_DELAY()": [
     "function",
+    []
+  ],
+  "WindDownStarted()": [
+    "event",
     []
   ],
   "Withdrawal(address,bytes32,address,uint256)": [
@@ -395,6 +557,15 @@
     "function",
     []
   ],
+  "cancel(bytes32)": [
+    "function",
+    [
+      [
+        "id",
+        false
+      ]
+    ]
+  ],
   "cancelDelegateUpdate()": [
     "function",
     []
@@ -415,6 +586,15 @@
   "claimProtocolFees()": [
     "function",
     []
+  ],
+  "claimableTao(address)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ]
+    ]
   ],
   "commitments(bytes32)": [
     "function",
@@ -442,6 +622,56 @@
     [
       [
         "_commitment",
+        false
+      ]
+    ]
+  ],
+  "execute(address,uint256,bytes,bytes32,bytes32)": [
+    "function",
+    [
+      [
+        "target",
+        false
+      ],
+      [
+        "value",
+        false
+      ],
+      [
+        "payload",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
+        false
+      ]
+    ]
+  ],
+  "executeBatch(address[],uint256[],bytes[],bytes32,bytes32)": [
+    "function",
+    [
+      [
+        "targets",
+        false
+      ],
+      [
+        "values",
+        false
+      ],
+      [
+        "payloads",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
         false
       ]
     ]
@@ -484,6 +714,15 @@
     [
       [
         "",
+        false
+      ]
+    ]
+  ],
+  "followDelegateSwap(bytes32)": [
+    "function",
+    [
+      [
+        "newDelegate",
         false
       ]
     ]
@@ -532,6 +771,19 @@
     "function",
     []
   ],
+  "getMinDelay()": [
+    "function",
+    []
+  ],
+  "getOperationState(bytes32)": [
+    "function",
+    [
+      [
+        "id",
+        false
+      ]
+    ]
+  ],
   "getRoleAdmin(bytes32)": [
     "function",
     [
@@ -568,6 +820,15 @@
     [
       [
         "role",
+        false
+      ]
+    ]
+  ],
+  "getTimestamp(bytes32)": [
+    "function",
+    [
+      [
+        "id",
         false
       ]
     ]
@@ -615,15 +876,126 @@
       ]
     ]
   ],
+  "hashOperation(address,uint256,bytes,bytes32,bytes32)": [
+    "function",
+    [
+      [
+        "target",
+        false
+      ],
+      [
+        "value",
+        false
+      ],
+      [
+        "data",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
+        false
+      ]
+    ]
+  ],
+  "hashOperationBatch(address[],uint256[],bytes[],bytes32,bytes32)": [
+    "function",
+    [
+      [
+        "targets",
+        false
+      ],
+      [
+        "values",
+        false
+      ],
+      [
+        "payloads",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
+        false
+      ]
+    ]
+  ],
   "hasher()": [
     "function",
     []
+  ],
+  "initialize(address,address,uint16,bytes32,address)": [
+    "function",
+    [
+      [
+        "admin",
+        false
+      ],
+      [
+        "treasury",
+        false
+      ],
+      [
+        "netuid",
+        false
+      ],
+      [
+        "target",
+        false
+      ],
+      [
+        "freezer",
+        false
+      ]
+    ]
   ],
   "isKnownRoot(bytes32)": [
     "function",
     [
       [
         "_root",
+        false
+      ]
+    ]
+  ],
+  "isOperation(bytes32)": [
+    "function",
+    [
+      [
+        "id",
+        false
+      ]
+    ]
+  ],
+  "isOperationDone(bytes32)": [
+    "function",
+    [
+      [
+        "id",
+        false
+      ]
+    ]
+  ],
+  "isOperationPending(bytes32)": [
+    "function",
+    [
+      [
+        "id",
+        false
+      ]
+    ]
+  ],
+  "isOperationReady(bytes32)": [
+    "function",
+    [
+      [
+        "id",
         false
       ]
     ]
@@ -661,6 +1033,77 @@
   "nullifierHashes(bytes32)": [
     "function",
     [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "onERC1155BatchReceived(address,address,uint256[],uint256[],bytes)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "onERC1155Received(address,address,uint256,uint256,bytes)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "onERC721Received(address,address,uint256,bytes)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
+      [
+        "",
+        false
+      ],
       [
         "",
         false
@@ -762,6 +1205,64 @@
       ]
     ]
   ],
+  "schedule(address,uint256,bytes,bytes32,bytes32,uint256)": [
+    "function",
+    [
+      [
+        "target",
+        false
+      ],
+      [
+        "value",
+        false
+      ],
+      [
+        "data",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
+        false
+      ],
+      [
+        "delay",
+        false
+      ]
+    ]
+  ],
+  "scheduleBatch(address[],uint256[],bytes[],bytes32,bytes32,uint256)": [
+    "function",
+    [
+      [
+        "targets",
+        false
+      ],
+      [
+        "values",
+        false
+      ],
+      [
+        "payloads",
+        false
+      ],
+      [
+        "predecessor",
+        false
+      ],
+      [
+        "salt",
+        false
+      ],
+      [
+        "delay",
+        false
+      ]
+    ]
+  ],
   "scheduleDelegateUpdate(bytes32)": [
     "function",
     [
@@ -824,6 +1325,14 @@
       ]
     ]
   ],
+  "startWindDown()": [
+    "function",
+    []
+  ],
+  "subnetRegisteredAt()": [
+    "function",
+    []
+  ],
   "supportsInterface(bytes4)": [
     "function",
     [
@@ -841,6 +1350,10 @@
     "function",
     []
   ],
+  "syncCustody()": [
+    "function",
+    []
+  ],
   "totalShares()": [
     "function",
     []
@@ -850,6 +1363,15 @@
     [
       [
         "",
+        false
+      ]
+    ]
+  ],
+  "updateDelay(uint256)": [
+    "function",
+    [
+      [
+        "newDelay",
         false
       ]
     ]
@@ -879,6 +1401,10 @@
         false
       ]
     ]
+  ],
+  "windingDown()": [
+    "function",
+    []
   ],
   "withdraw(bytes,bytes32,bytes32,address,address,uint256,uint256)": [
     "function",

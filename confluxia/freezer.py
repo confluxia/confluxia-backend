@@ -8,7 +8,7 @@ from eth_abi import decode
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_utils import keccak, to_checksum_address
-from web3.exceptions import TransactionNotFound
+from web3.exceptions import ContractLogicError, TransactionNotFound
 
 from .config import Settings
 from .indexer import open_rpc
@@ -75,7 +75,12 @@ async def process(db, w, signer, cfg):
                   data=calldata('freeze(address,bytes32)', op, case),
                   nonce=await w.eth.get_transaction_count(signer.address, 'pending'),
                   gasPrice=await w.eth.gas_price)
-        tx['gas'] = await w.eth.estimate_gas({**tx, 'from': signer.address})
+        try:
+            tx['gas'] = await w.eth.estimate_gas({**tx, 'from': signer.address})
+        except ContractLogicError:
+            # The operator is already frozen, has left, or cannot be frozen again yet. Other cases must not wait.
+            logging.warning('The manager rejects a freeze for job %s. Retrying later', job['id'])
+            continue
         if tx['gas'] > 300000 or tx['gas'] * tx['gasPrice'] > 10**16:
             raise RuntimeError('Freeze gas cap exceeded')
         signed = signer.sign_transaction(tx)

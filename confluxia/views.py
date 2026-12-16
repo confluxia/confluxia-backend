@@ -39,6 +39,7 @@ def operator_view(row) -> dict:
         "operator": row["operator"], "shares": str(int(row["shares"])), "alpha_rao": str(int(row["alpha_rao"])),
         "capacity_wei": str(int(row["capacity_wei"])), "unlock_at": row["unlock_at"] or None,
         "frozen": row["evidence"] is not None, "evidence": row["evidence"], "frozen_at": row["frozen_at"] or None,
+        "claimable_tao_wei": str(int(row["claimable_tao_wei"])),
     }
 
 

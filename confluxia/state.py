@@ -207,6 +207,11 @@ class StateReader:
             custody = calls.add(self.manager, "balance()(uint256)", optional=True)
             # The first manager reverts here while it holds only fees, because the chain hides 500 rao of its balance.
             surplus = calls.add(self.manager, "surplusTao()(uint256)", optional=True)
+            # Missing from the first deployed manager, which cannot follow a hotkey swap at once either.
+            winding_down = calls.add(self.manager, "windingDown()(bool)", optional=True)
+            registered_at = calls.add(self.manager, "subnetRegisteredAt()(uint64)", optional=True)
+            registration = calls.add(
+                SUBNET, "getNetworkRegistrationBlock(uint16)(uint64)", self.netuid, optional=True)
             roles = [calls.add(self.manager, "getRoleMembers(bytes32)(address[])", role)
                      for role in (ADMIN_ROLE, FREEZER_ROLE)]
             operators = await self.operators(connection)
@@ -216,6 +221,8 @@ class StateReader:
                 position["alpha"] = calls.add(self.manager, "alpha(address)(uint256)", row["operator"], optional=True)
                 position["capacity"] = calls.add(
                     self.manager, "capacity(address)(uint256)", row["operator"], optional=True)
+                position["claimable"] = calls.add(
+                    self.manager, "claimableTao(address)(uint256)", row["operator"], optional=True)
                 if row["hotkey"]:
                     position["neuron"] = calls.add(
                         NEURON, "getUid(uint16,bytes32)(bool,uint16)", self.netuid, hotkey_public_key(row["hotkey"]))
@@ -245,14 +252,21 @@ class StateReader:
 
         positions = []
         if self.manager:
-            states["manager"] = self.manager_state(
-                {**take(manager), "surplus_wei": result[surplus] or 0}, result[custody], *(result[r] for r in roles))
+            known = None not in (result[registered_at], result[registration])
+            fields = {
+                **take(manager), "surplus_wei": result[surplus] or 0, "winding_down": result[winding_down],
+                # Bittensor reuses netuids. Staking closes by itself once another subnet has this one.
+                "subnet_replaced": result[registered_at] != result[registration] if known else None,
+            }
+            states["manager"] = self.manager_state(fields, result[custody], *(result[r] for r in roles))
             for address, group in operator_calls:
                 row = take(group)
                 registered, uid = row.get("neuron") or (False, None)
+                claimable = row["claimable"] or 0
                 positions.append((
                     self.chain_id, address, block, row["shares"], row["alpha"] or 0, row["capacity"] or 0,
                     row["unlock_at"], hex32(row["evidence"]), row["frozen_at"], uid if registered else None,
+                    claimable - claimable % fields["settlement_unit"],
                 ))
             self.check_positions(int(states["manager"]["total_shares"]), positions)
         if read_metagraph:

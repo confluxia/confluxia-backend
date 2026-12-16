@@ -180,3 +180,5 @@ CREATE TABLE IF NOT EXISTS epoch_weights (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (chain_id, netuid, epoch_block)
 );
+-- Surplus TAO credited to the position. Only redeemTao pays it.
+ALTER TABLE operator_state ADD COLUMN IF NOT EXISTS claimable_tao_wei numeric(78,0) NOT NULL DEFAULT 0;

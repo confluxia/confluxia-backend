@@ -10,7 +10,9 @@ The API and indexer load the same `backend/.env`. Preserve the existing password
 
 ## Testnet deployment
 
-Run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures from the sibling contracts repository (pass `964` for mainnet). The active deployment includes five TAOConfluxia pools, ConfluxiaRelayerManager and the shared MiMCSponge and VerifierV2 dependencies.
+Build the sibling contracts repository with `yarn hardhat build`, then run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures (pass `964` for mainnet). A deployment includes five TAOConfluxia pools, the ConfluxiaRelayerManager proxy, its UpgradeTimelock and the shared MiMCSponge and VerifierV2 dependencies. The manager's address is the proxy's, which upgrades keep. Update the addresses in `frontend/src/config/testnet.ts`, `miner/confluxia_cli/pools.py` and `RELAY_MANAGER` to match.
+
+After an upgrade of the manager, run the script again so that new functions and events are decoded, then rebuild the backend. The contract list stays the same, so no reindex is needed. Upgrades appear in `GET /v1/events` as `Upgraded` from the proxy and as `CallScheduled`, `CallExecuted` or `Cancelled` from the timelock.
 
 A changed contract list needs a new index. Stop the indexer, then run `docker compose run --rm indexer python -m confluxia.indexer --reindex` and start it again. This deletes indexed blocks, transactions, events, volume and stored state for the chain. Linked wallets and relay jobs are kept. Do this soon after deploying: the local node keeps about 256 blocks (50 minutes), and older deposits cannot be indexed afterwards. `history_complete` in `GET /v1/pools` shows whether a pool is missing deposits.
 
@@ -28,8 +30,8 @@ Each response gives the `block_number` and `block_time` it describes. Relay endp
 | `GET /v1/pools` | Public | Denomination, balance, deposits, withdrawals, unspent notes and latest Merkle root of each pool |
 | `GET /v1/pools/{address}/deposits` | Public | Ordered commitments for rebuilding the Merkle tree |
 | `POST /v1/pools/{address}/spent` | Public | Whether up to 100 `nullifier_hashes` are spent |
-| `GET /v1/manager` | Public | Fee, treasury, accrued fees, pending changes, exit delay, role members and custody |
-| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, unlock time, freeze status, relayed withdrawals and fees, and whether each operator is polling for jobs |
+| `GET /v1/manager` | Public | Fee, treasury, accrued fees, pending changes, exit delay, role members and custody. `winding_down` and `subnet_replaced` are null if the manager does not report them |
+| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, credited surplus TAO, unlock time, freeze status, relayed withdrawals and fees, and whether each operator is polling for jobs |
 | `GET /v1/subnet` | Public | Alpha prices, weight-setting hyperparameters and neurons by UID |
 | `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
 | `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
