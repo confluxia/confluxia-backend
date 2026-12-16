@@ -19,11 +19,9 @@ from .stats import (
     AttachedAddress,
     MinerVolumeResponse,
     PublicVolumeResponse,
-    WeightsResponse,
     miner_volume,
     public_volume,
     snapshot,
-    validator_weights,
 )
 
 
@@ -166,16 +164,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         authorized = await consume_challenge(connection, config, "list_addresses", body)
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await miner_volume(connection, await snapshot(connection, config.chain_id), authorized["hotkey"])
-
-    @app.post("/v1/validators/weights")
-    async def weights(
-        body: SignedChallenge,
-        connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
-        config: Annotated[Settings, Depends(get_settings)],
-    ) -> WeightsResponse:
-        await consume_challenge(connection, config, "validator_weights", body)
-        async with connection.transaction(isolation="repeatable_read", readonly=True):
-            return await validator_weights(connection, await snapshot(connection, config.chain_id))
 
     from .relay import register
     register(app, acquire_connection, get_settings)

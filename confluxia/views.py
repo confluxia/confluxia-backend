@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .activity import activity_page, hex_string
 from .auth import SignedChallenge, consume_challenge
 from .config import EvmAddress, load_contracts
+from .rewards import reward_scores
+from .stats import miner_volume, snapshot
 
 # Bittensor produces a block every 12 seconds. Older state than this must not back a relay.
 MAX_STATE_AGE = 120
@@ -38,6 +40,37 @@ def operator_view(row) -> dict:
         "capacity_wei": str(int(row["capacity_wei"])), "unlock_at": row["unlock_at"] or None,
         "frozen": row["evidence"] is not None, "evidence": row["evidence"], "frozen_at": row["frozen_at"] or None,
     }
+
+
+def pool_addresses(cfg) -> list[str]:
+    return [c.address for c in load_contracts(cfg.contracts_file)[0].values() if c.trading_pool]
+
+
+async def current_scores(db, cfg) -> dict[str, dict]:
+    manager = await load_state(db, cfg.chain_id, "manager", fresh=True)
+    market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
+    return await reward_scores(
+        db, cfg, pool_addresses(cfg), manager["address"], int(market["alpha_price_wei"] or 0))
+
+
+async def relay_activity(db, cfg, manager) -> dict:
+    """Relayed withdrawals per operator from public pool events, and whether the operator is polling for jobs."""
+    rows = await db.fetch(
+        """SELECT s.operator, count(e.fee) AS relays, coalesce(sum(e.fee), 0)::text AS fees_wei,
+                  count(e.fee) FILTER (WHERE e.recent) AS relays_24h,
+                  coalesce(sum(e.fee) FILTER (WHERE e.recent), 0)::text AS fees_wei_24h,
+                  EXISTS (SELECT FROM relay_operators r WHERE r.manager=$2 AND r.operator=s.operator
+                          AND NOT r.paused AND r.seen > now() - interval '30 seconds') AS online
+           FROM operator_state s LEFT JOIN (
+               SELECT l.arguments->>'relayer' AS relayer, (l.arguments->>'fee')::numeric AS fee,
+                      b.block_time > now() - interval '24 hours' AS recent
+               FROM contract_logs l JOIN contract_transactions t USING (chain_id, tx_hash)
+               JOIN indexed_blocks b ON b.chain_id=t.chain_id AND b.number=t.block_number
+               WHERE l.chain_id=$1 AND l.contract_address = ANY($3::text[]) AND l.event_name='Withdrawal'
+                 AND (l.arguments->>'fee')::numeric > 0
+           ) e ON e.relayer=s.operator
+           WHERE s.chain_id=$1 GROUP BY s.operator""", cfg.chain_id, manager, pool_addresses(cfg))
+    return {row["operator"]: {k: v for k, v in row.items() if k != "operator"} for row in rows}
 
 
 def register(app, connection, settings):
@@ -103,8 +136,10 @@ def register(app, connection, settings):
         rows = await db.fetch(
             "SELECT * FROM operator_state WHERE chain_id=$1 ORDER BY capacity_wei DESC, alpha_rao DESC, operator",
             cfg.chain_id)
+        activity = await relay_activity(db, cfg, state["address"])
         return {"block_number": state["block_number"], "block_time": state["block_time"], "netuid": state["netuid"],
-                "total_shares": state["total_shares"], "items": [operator_view(row) for row in rows]}
+                "total_shares": state["total_shares"],
+                "items": [{**operator_view(row), **activity[row["operator"]]} for row in rows]}
 
     @app.get("/v1/relayers/{operator}")
     async def relayer(operator: EvmAddress, db=Db, cfg=Config):
@@ -114,7 +149,8 @@ def register(app, connection, settings):
         if row is None:
             raise HTTPException(404, "No stake for this operator")
         return {"block_number": state["block_number"], "block_time": state["block_time"],
-                "exit_delay": state["exit_delay"], **operator_view(row)}
+                "exit_delay": state["exit_delay"], **operator_view(row),
+                **(await relay_activity(db, cfg, state["address"]))[row["operator"]]}
 
     @app.get("/v1/subnet")
     async def subnet(db=Db, cfg=Config):
@@ -172,9 +208,23 @@ def register(app, connection, settings):
             raise HTTPException(404, "Not finalized, or not a Confluxia transaction")
         return page["items"][0]
 
+    @app.post("/v1/validators/scores")
+    async def scores(body: SignedChallenge, db=Db, cfg=Config):
+        """TAO owed to each miner for the last 24 hours. Validators scale it to the subnet's miner emission."""
+        await consume_challenge(db, cfg, "validator_weights", body)
+        async with db.transaction(isolation="repeatable_read", readonly=True):
+            state = await load_state(db, cfg.chain_id, "manager", fresh=True)
+            rows = await current_scores(db, cfg)
+        return {
+            "chain_id": cfg.chain_id, "netuid": cfg.netuid, "window": "24h", "block_number": state["block_number"],
+            "traffic_reward_percent": cfg.traffic_reward_percent, "relay_reward_percent": cfg.relay_reward_percent,
+            "relay_full_stake_tao": str(cfg.relay_full_stake_tao),
+            "items": [{"hotkey": hotkey, **{k: str(v) for k, v in row.items()}} for hotkey, row in sorted(rows.items())],
+        }
+
     @app.post("/v1/miner/status")
     async def miner_status(body: SignedChallenge, db=Db, cfg=Config):
-        """Everything a miner needs about its own registration, collateral and relay earnings."""
+        """A miner's own registration, collateral, relay earnings and the traffic from its linked wallets."""
         hotkey = (await consume_challenge(db, cfg, "miner_status", body))["hotkey"]
         state = await load_state(db, cfg.chain_id, "manager")
         graph = await load_state(db, cfg.chain_id, "metagraph")
@@ -206,9 +256,13 @@ def register(app, connection, settings):
             """SELECT id, operator, pool, amount::text AS amount_wei, fee::text AS fee_wei, state, created, deadline,
                       settled, tx FROM relay_jobs WHERE manager=$1 AND hotkey=$2 ORDER BY created DESC LIMIT 20""",
             manager, hotkey)
+        owed = (await current_scores(db, cfg)).get(hotkey)
+        traffic = await miner_volume(db, await snapshot(db, cfg.chain_id), hotkey)
         return {
             "hotkey": hotkey, "chain_id": cfg.chain_id, "netuid": cfg.netuid, "block_number": state["block_number"],
             "neuron": next((n for n in graph["neurons"] if n["hotkey"] == hotkey), None),
             "metagraph_block": graph["block_number"], "operators": operators, "earnings": dict(earnings),
+            "reward_24h": owed and {k: str(v) for k, v in owed.items()},
+            "traffic": traffic.model_dump(include={"windows", "addresses"}),
             "recent_jobs": [{**job, "tx": hex_string(job["tx"])} for job in jobs],
         }

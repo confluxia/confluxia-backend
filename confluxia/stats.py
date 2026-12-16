@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-from decimal import Decimal, localcontext
 
 from pydantic import BaseModel
 
@@ -53,16 +52,6 @@ class AddressVolume(AttachedAddress):
 class MinerVolumeResponse(VolumeResponse):
     hotkey: str
     addresses: list[AddressVolume]
-
-
-class MinerWeight(BaseModel):
-    hotkey: str
-    weight: str
-
-
-class WeightsResponse(Snapshot):
-    window: str = "24h"
-    weights: list[MinerWeight]
 
 
 def volume_selects() -> str:
@@ -166,29 +155,3 @@ async def miner_volume(connection, state: Snapshot, hotkey: str) -> MinerVolumeR
             for row in rows
         ],
     )
-
-
-async def validator_weights(connection, state: Snapshot) -> WeightsResponse:
-    rows = await connection.fetch(
-        """WITH recent_volume AS (
-               SELECT a.hotkey, sum(e.amount_wei) AS amount
-               FROM volume_events e
-               JOIN miner_addresses a ON a.chain_id = e.chain_id AND a.evm_address = e.participant
-               WHERE e.chain_id = $1 AND e.block_time > $2::timestamptz - interval '24 hours'
-                 AND e.block_time <= $2
-               GROUP BY a.hotkey
-           )
-           SELECT miners.hotkey, COALESCE(recent_volume.amount, 0) AS amount
-           FROM (SELECT DISTINCT hotkey FROM miner_addresses WHERE chain_id = $1) miners
-           LEFT JOIN recent_volume USING (hotkey)
-           ORDER BY miners.hotkey""",
-        state.chain_id, state.as_of,
-    )
-    total = sum(int(row["amount"]) for row in rows)
-    with localcontext() as context:
-        context.prec = 30
-        weights = [
-            MinerWeight(hotkey=row["hotkey"], weight=format(row["amount"] / Decimal(total), "f") if total else "0")
-            for row in rows
-        ]
-    return WeightsResponse(**state.model_dump(), weights=weights)

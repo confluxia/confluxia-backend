@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from web3.exceptions import ContractLogicError
 
 from .abi import calldata
-from .auth import SignedAttachment, SignedChallenge, consume_challenge
+from .auth import SignedAttachment, consume_challenge
 from .config import EvmAddress, load_contracts
 from .indexer import open_rpc
 from .views import load_state
@@ -230,18 +230,3 @@ def register(app, connection, settings):
                               ticket(body.token), cfg.relay_manager.lower())
         check(j, status=404)
         return dict(state=j['state'], tx='0x'+j['tx'].hex() if j['tx'] else None)
-
-    @app.post('/v1/relay/weights')
-    async def weights(body: SignedChallenge, db=Depends(connection), cfg=Depends(enabled)):
-        await consume_challenge(db, cfg, 'validator_weights', body)
-        await fresh(db, cfg.chain_id)
-        rows = await db.fetch("""SELECT j.hotkey,sum(j.fee)::text AS fee_wei FROM relay_jobs j
-            JOIN relay_operators o USING(manager,operator)
-            WHERE manager=$1 AND NOT paused AND state='finalized' AND settled>now()-interval '24 hours'
-            AND fee=amount*5/10000 AND NOT EXISTS (SELECT 1 FROM miner_addresses m
-            WHERE m.chain_id=$2 AND m.hotkey=j.hotkey AND m.evm_address=j.recipient)
-            GROUP BY j.hotkey ORDER BY j.hotkey""", cfg.relay_manager.lower(), cfg.chain_id)
-        graph = await load_state(db, cfg.chain_id, 'metagraph')
-        uids = {n['hotkey']: n['uid'] for n in graph['neurons']}
-        return dict(chain_id=cfg.chain_id, netuid=cfg.netuid, metagraph_block=graph['block_number'],
-                    items=[dict(r, uid=uids.get(r['hotkey'])) for r in rows])

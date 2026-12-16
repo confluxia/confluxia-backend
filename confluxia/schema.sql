@@ -169,3 +169,5 @@ CREATE TABLE IF NOT EXISTS operator_state (
 CREATE INDEX IF NOT EXISTS contract_logs_event ON contract_logs (chain_id, contract_address, event_name);
 CREATE INDEX IF NOT EXISTS contract_logs_operator ON contract_logs (chain_id, (arguments->>'operator'))
     WHERE arguments ? 'operator';
+-- Gas used at the block's base fee. Unknown for native EVM calls.
+ALTER TABLE contract_transactions ADD COLUMN IF NOT EXISTS gas_cost_wei numeric(78,0);

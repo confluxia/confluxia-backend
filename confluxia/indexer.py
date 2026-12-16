@@ -197,12 +197,12 @@ class Indexer:
         tx_rows, log_rows, volume_rows = [], [], []
 
         def record(number, tx_hash, index, sender, destination, created, payload, value,
-                   successful, gas_used, events, direct, native_block=None, signer=None):
+                   successful, gas_used, events, direct, native_block=None, signer=None, gas_cost=None):
             selector = payload[:4] if destination else b""
             decoded = unpack(selector, payload[4:]) if direct else (None, None)
             tx_rows.append((
                 self.chain_id, tx_hash, number, index, sender, destination, created, selector,
-                value, successful, gas_used, payload, *decoded, native_block, signer,
+                value, successful, gas_used, payload, *decoded, native_block, signer, gas_cost,
             ))
             for event in events:
                 address = event["address"].lower()
@@ -240,8 +240,10 @@ class Indexer:
             tracked_creation = deployment is not None and number == deployment.start_block
             if not (direct or events or tracked_creation):
                 continue
+            prices = [price for price in (receipt.get("effectiveGasPrice"), block.get("baseFeePerGas")) if price is not None]
             record(number, tx_hash, receipt["transactionIndex"], sender, destination, created,
-                   bytes(tx["input"]), tx["value"], successful, receipt["gasUsed"], events, direct)
+                   bytes(tx["input"]), tx["value"], successful, receipt["gasUsed"], events, direct,
+                   gas_cost=receipt["gasUsed"] * min(prices) if prices else None)
 
         for number, task in native_requests.items():
             for call in task.result():

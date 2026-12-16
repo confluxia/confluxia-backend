@@ -106,9 +106,6 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             await reconcile(db,chain)
             await reconcile(db,chain)
             self.assertEqual(post('status',token=q['token']).json()['state'],'finalized')
-            scores = post('weights',**validator.proof(client,'validator_weights')).json()
-            self.assertEqual(scores,dict(chain_id=chain,netuid=netuid,metagraph_block=1,
-                                         items=[dict(hotkey=miner.hotkey,fee_wei=q['fee'],uid=3)]))
             settled = dict(await db.fetchrow('SELECT * FROM relay_jobs'))
             self.assertIsNone(evidence(settled,cfg))
             other = '0x'+'03'*20

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
@@ -29,6 +30,9 @@ class Settings(BaseSettings):
     auth_audience: str = Field(min_length=1, max_length=255, pattern=r"^https?://\S+$")
     validator_hotkeys: frozenset[str] = frozenset()
     validator_permit_access: bool = False
+    traffic_reward_percent: int = Field(default=120, ge=0, le=1000)
+    relay_reward_percent: int = Field(default=120, ge=0, le=1000)
+    relay_full_stake_tao: Decimal = Field(default=Decimal(100), ge=Decimal("0.000000001"), le=10**7)
     relay_manager: EvmAddress | None = None
     rpc_url: str = "http://nginx/rpc"
 

@@ -29,12 +29,12 @@ Each response gives the `block_number` and `block_time` it describes. Relay endp
 | `GET /v1/pools/{address}/deposits` | Public | Ordered commitments for rebuilding the Merkle tree |
 | `POST /v1/pools/{address}/spent` | Public | Whether up to 100 `nullifier_hashes` are spent |
 | `GET /v1/manager` | Public | Fee, treasury, accrued fees, pending changes, exit delay, role members and custody |
-| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, unlock time and freeze status per operator |
+| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, unlock time, freeze status, relayed withdrawals and fees, and whether each operator is polling for jobs |
 | `GET /v1/subnet` | Public | Alpha prices, weight-setting hyperparameters and neurons by UID |
 | `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
 | `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
-| `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings and recent jobs |
-| `POST /v1/relay/weights` | Validator hotkey signature (`validator_weights`) | Finalized relay fees of each miner over 24 hours, with its UID |
+| `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings, recent jobs and traffic volume |
+| `POST /v1/validators/scores` | Validator hotkey signature (`validator_weights`) | TAO owed to each miner for the last 24 hours, by role. See [Rewards](#rewards) |
 
 Fields ending in `_wei`, `_rao` and `_shares` are decimal strings. Public responses never link a hotkey to an operator address.
 
@@ -55,7 +55,6 @@ Each item identifies its source as ethereum or native. For native calls tx_hash 
 | `POST /v1/auth/challenge` | Public | A five-minute, one-use signing challenge for the requested action |
 | `POST /v1/miner/addresses` | Miner hotkey and EVM signatures | The newly attached address or its existing attachment to the same hotkey |
 | `POST /v1/miner/addresses/query` | Miner hotkey signature | The signer's attached addresses, per-address volume, and combined volume |
-| `POST /v1/validators/weights` | Allowlisted validator hotkey signature | Miner hotkeys and normalized weights based on 24-hour volume |
 
 To authenticate, send `hotkey` and `purpose` to the challenge endpoint. Use `attach_address`, `list_addresses`, or `validator_weights`. Include `evm_address` for `attach_address`. Sign the returned `message` exactly as UTF-8 bytes with the miner's or validator's sr25519 hotkey using `wallet.hotkey.sign(message.encode("utf-8"))`. For an attachment, sign the same message with the EVM account's `personal_sign` method. The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can produce an EIP-191 ECDSA signature. [Bittensor signing documentation](https://guides.learnbittensor.org/keys/btwallet/keypair), [ERC-191 signed data standard](https://eips.ethereum.org/EIPS/eip-191).
 
@@ -67,7 +66,18 @@ The worker stores direct mined transactions, including reverted calls, and logs 
 
 Each successful deposit and withdrawal contributes its pool's gross denomination once. Totals include both legs. Deposits are attributed to the transaction sender, and withdrawals to the event's recipient. That attribution applies to indexed activity from before and after the address was attached. Amounts are decimal strings in EVM wei, with `10^18` wei per TAO.
 
-A miner's weight is their attached wallets' 24-hour volume divided by the 24-hour volume of all attached wallets. Miners with no activity receive zero weight. The validator response includes the hotkeys and dimensionless decimal weight strings. Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PERMIT_ACCESS=true` to also accept any hotkey with a validator permit on NETUID.
+Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PERMIT_ACCESS=true` to also accept any hotkey with a validator permit on NETUID.
+
+## Rewards
+
+`POST /v1/validators/scores` reports what each miner is owed for the last 24 hours in TAO:
+
+- **Traffic:** `(protocol fees + gas) * TRAFFIC_REWARD_PERCENT`. Gas counts for direct pool deposits and withdrawals sent by linked wallets. A protocol fee belongs to the withdrawal's recipient.
+- **Relaying:** `gas of finalized relays * RELAY_REWARD_PERCENT * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is the operator's alpha at the current spot price. Frozen, paused or unregistered operators and relays to the miner's own linked wallets earn nothing.
+
+Both percentages default to 120 and the full stake to 100 TAO. Gas counts at the block's base fee, so paying a higher gas price earns nothing extra. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
+
+`confluxia weights` in the miner CLI divides these amounts by the subnet's actual miner emission. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it.
 
 Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
 

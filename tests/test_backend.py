@@ -43,7 +43,7 @@ class SimulatedEvm:
             "number": number,
             "hash": block_hash or digest(number),
             "parentHash": digest(number - 1),
-            "timestamp": int(timestamp.timestamp()),
+            "timestamp": int(timestamp.timestamp()), "baseFeePerGas": 10,
             "transactions": [],
         }
 
@@ -70,7 +70,7 @@ class SimulatedEvm:
             })
         self.receipts[tx_hash] = {
             "contractAddress": None, "blockHash": block["hash"], "transactionHash": tx_hash,
-            "transactionIndex": tx_index, "gasUsed": 22_000, "status": int(successful), "logs": logs,
+            "transactionIndex": tx_index, "gasUsed": 22_000, "effectiveGasPrice": 50, "status": int(successful), "logs": logs,
         }
 
     async def get_block(self, number, full_transactions=False):
@@ -124,7 +124,8 @@ class BackendTest(unittest.TestCase):
             await connection.execute("INSERT INTO indexed_chains VALUES ($1, $2)", CHAIN_ID, self.indexer.fingerprint)
             await self.indexer.index_batch(connection, self.evm, {POOL: DENOMINATION}, FIRST_BLOCK, TIP, None)
             return await connection.fetchrow(
-                """SELECT count(*) AS transactions, count(*) FILTER (WHERE NOT successful) AS reverted
+                """SELECT count(*) AS transactions, count(*) FILTER (WHERE NOT successful) AS reverted,
+                          min(gas_cost_wei)::bigint AS gas_cost
                    FROM contract_transactions""",
             )
         finally:
@@ -171,7 +172,7 @@ class BackendTest(unittest.TestCase):
         self.evm.add_transaction(TIP, bob.wallet.address, PROXY, event=WITHDRAWAL, recipient=alice.wallet.address)
         self.evm.add_transaction(TIP, bob.wallet.address, successful=False)
         counts = asyncio.run(self.provision())
-        self.assertEqual(dict(counts), {"transactions": 5, "reverted": 1})
+        self.assertEqual(dict(counts), {"transactions": 5, "reverted": 1, "gas_cost": 220_000})
 
         config = Settings(
             database_url=self.database_url, auth_audience="http://testserver", validator_hotkeys={validator.hotkey},
@@ -179,7 +180,6 @@ class BackendTest(unittest.TestCase):
         )
         attachment = "/v1/miner/addresses"
         query_addresses = "/v1/miner/addresses/query"
-        weights = "/v1/validators/weights"
         with TestClient(create_app(config)) as client:
             path = f"/v1/pools/{POOL}/deposits"
             self.assertEqual(client.get(path + "?start=1&limit=1").json(),
@@ -234,7 +234,7 @@ class BackendTest(unittest.TestCase):
             )
 
             alice_query = alice.proof(client, "list_addresses")
-            self.assertEqual(client.post(weights, json=alice_query).status_code, 401)
+            self.assertEqual(client.post("/v1/miner/status", json=alice_query).status_code, 401)
             forged = {**alice_query, "hotkey_signature": bob_proof["hotkey_signature"]}
             self.assertEqual(client.post(query_addresses, json=forged).status_code, 401)
             result = client.post(query_addresses, json=alice_query)
@@ -246,14 +246,6 @@ class BackendTest(unittest.TestCase):
 
             refused = client.post("/v1/auth/challenge", json={"hotkey": bob.hotkey, "purpose": "validator_weights"})
             self.assertEqual(refused.status_code, 403)
-            result = client.post(weights, json=validator.proof(client, "validator_weights")).json()
-            self.assertNotIn(alice.wallet.address.lower(), json.dumps(result))
-            self.assertNotIn(bob.wallet.address.lower(), json.dumps(result))
-            by_miner = {row["hotkey"]: float(row["weight"]) for row in result["weights"]}
-            self.assertAlmostEqual(by_miner[alice.hotkey], 2 / 3)
-            self.assertAlmostEqual(by_miner[bob.hotkey], 1 / 3)
 
             asyncio.run(self.reorganize())
             self.assertEqual(client.get("/v1/volume").json()["windows"]["1h"]["total_wei"], "0")
-            result = client.post(weights, json=validator.proof(client, "validator_weights")).json()
-            self.assertEqual({row["hotkey"]: row["weight"] for row in result["weights"]}, {alice.hotkey: "0", bob.hotkey: "1"})

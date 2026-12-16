@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -80,6 +81,9 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         await self.log(1, POOL, "Deposit", commitment=HASH, leafIndex="0", timestamp="1")
         await self.log(1, POOL, "Deposit", commitment="0x" + "ce" * 32, leafIndex="1", timestamp="1")
         await self.log(2, POOL, "Withdrawal", to=ADMIN, nullifierHash=HASH, relayer=ADMIN, fee="0")
+        await self.log(2, POOL, "Withdrawal", to=ADMIN, nullifierHash="0x" + "dd" * 32, relayer=self.operator, fee=str(5 * 10**14))
+        # Only pool events count, whatever a transaction to another contract emits.
+        await self.log(2, MANAGER, "Withdrawal", to=ADMIN, nullifierHash="0x" + "ee" * 32, relayer=self.operator, fee="9")
         await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, self.operator, self.miner.hotkey)
         hotkeys = [hotkey_public_key(s.hotkey) for s in (self.miner, self.validator)]
         self.answers = {
@@ -139,7 +143,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(status["synced"])
             self.assertEqual([c["name"] for c in status["contracts"]], ["ConfluxiaRelayerManager", "TAOConfluxia_1"])
             pool, = client.get("/v1/pools").json()["items"]
-            self.assertEqual((pool["deposits"], pool["withdrawals"], pool["unspent"]), (2, 1, 1))
+            self.assertEqual((pool["deposits"], pool["withdrawals"], pool["unspent"]), (2, 2, 0))
             self.assertTrue(pool["history_complete"])
             self.assertEqual(pool["balance_wei"], str(10**18))
             spent = client.post(f"/v1/pools/{POOL}/spent", json={"nullifier_hashes": [HASH.upper().replace("X", "x"), "0x" + "00" * 32]})
@@ -155,6 +159,8 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             # The wallet link is private, and a UID would reveal it.
             self.assertNotIn(self.miner.hotkey, json.dumps(relayers))
             self.assertNotIn("uid", relayers["items"][0])
+            self.assertEqual({k: relayers["items"][0][k] for k in ("relays", "fees_wei", "relays_24h", "online")},
+                             {"relays": 1, "fees_wei": str(5 * 10**14), "relays_24h": 1, "online": False})
             self.assertEqual(client.get("/v1/relayers/" + self.operator).json()["capacity_wei"], str(10**19))
             self.assertEqual(client.get("/v1/relayers/" + GONE).status_code, 404)
             subnet = client.get("/v1/subnet").json()
@@ -163,7 +169,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
 
             page = client.get("/v1/events", params={"limit": 4}).json()
             rest = client.get("/v1/events", params={"cursor": page["next_cursor"]}).json()
-            self.assertEqual((len(page["items"]), len(rest["items"]), rest["next_cursor"]), (4, 2, None))
+            self.assertEqual((len(page["items"]), len(rest["items"]), rest["next_cursor"]), (4, 4, None))
             found = client.get("/v1/events", params={"operator": GONE, "contract": MANAGER}).json()["items"]
             self.assertEqual([e["name"] for e in found], ["Exited", "Staked"])
             self.assertEqual(client.get("/v1/events?cursor=bad").status_code, 422)
@@ -176,6 +182,8 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             mine = client.post("/v1/miner/status", json=proof).json()
             self.assertEqual(mine["neuron"]["uid"], 0)
             self.assertTrue(mine["operators"][0]["registered"])
+            self.assertEqual([a["evm_address"] for a in mine["traffic"]["addresses"]], [self.operator])
+            self.assertEqual(mine["traffic"]["windows"]["24h"]["total_wei"], "0")
             self.assertEqual(mine["operators"][0]["available_wei"], str(10**19))
             self.assertEqual(client.post("/v1/miner/status", json=proof).status_code, 401)
             stranger = client.post("/v1/miner/status", json=Signer().proof(client, "miner_status")).json()
@@ -202,6 +210,69 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(node.requests, 5)
         with self.assertLogs("confluxia.state", "ERROR"):
             await self.refresh(Node({**self.answers, "totalShares()(uint256)": 9999}), 28)
+
+    async def pay(self, number, sender, gas, *, age="1 hour", **logs):
+        """Add one direct pool transaction in its own block."""
+        tx_hash = bytes([200 + number]) * 32
+        await self.db.execute("INSERT INTO indexed_blocks VALUES ($1, $2, $3, now() - $4::text::interval)",
+                              CHAIN, number, tx_hash, age)
+        await self.db.execute(
+            """INSERT INTO contract_transactions (chain_id, tx_hash, block_number, tx_index, sender, destination,
+               selector, value_wei, successful, gas_cost_wei) VALUES ($1, $2, $3, 0, $4, $5, '', 0, true, $6)""",
+            CHAIN, tx_hash, number, sender, POOL, gas)
+        for index, (name, arguments) in enumerate(logs.items()):
+            await self.db.execute(
+                "INSERT INTO contract_logs VALUES ($1, $2, $3, $4, '{}', '', $5, $6)", CHAIN, tx_hash, index,
+                MANAGER if name == "ProtocolFeeAccrued" else POOL, name, json.dumps(arguments))
+        return tx_hash
+
+    async def test_rewards(self):
+        other = Signer()
+        wallet = other.wallet.address.lower()
+        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, wallet, other.hotkey)
+        await self.db.execute("INSERT INTO relay_operators VALUES ($1, $2, $3)", MANAGER, self.operator, self.miner.hotkey)
+
+        def withdrawal(recipient):
+            return {"to": recipient, "nullifierHash": HASH, "relayer": self.operator, "fee": "777"}
+
+        fee = {"source": POOL, "amount": "500"}
+        await self.pay(10, wallet, 1000, Deposit={"leafIndex": "7"})
+        await self.pay(11, wallet, 2000, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(wallet))
+        # None of these earn anything: too old, no pool event, or an unlinked sender and recipient.
+        await self.pay(12, wallet, 9999, age="25 hours", Deposit={"leafIndex": "8"})
+        await self.pay(13, wallet, 9999)
+        await self.pay(14, ADMIN, 9999, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(ADMIN))
+        # One relay for another miner's wallet, and one for the relayer's own wallet.
+        for number, recipient in ((15, wallet), (16, self.operator)):
+            tx = await self.pay(number, self.operator, 10_000, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(recipient))
+            await self.db.execute(
+                """INSERT INTO relay_jobs (id, ticket, manager, operator, hotkey, pool, recipient, amount, fee, state, tx, settled)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 1, 'finalized', $2, now())""",
+                uuid4(), tx, MANAGER, self.operator, self.miner.hotkey, POOL, recipient)
+
+        async def scores(alpha_rao, **options):
+            await self.refresh(Node({**self.answers, "alpha(address)(uint256)": alpha_rao}), 30)
+            with self.client(validator_hotkeys={self.validator.hotkey}, **options) as client:
+                response = client.post("/v1/validators/scores", json=self.validator.proof(client, "validator_weights"))
+                mine = client.post("/v1/miner/status", json=self.miner.proof(client, "miner_status")).json()
+            rows = {row["hotkey"]: row for row in response.json()["items"]}
+            self.assertEqual(mine["reward_24h"], {k: v for k, v in rows[self.miner.hotkey].items() if k != "hotkey"})
+            return rows
+
+        # At 0.001 TAO per alpha, 50,000 alpha is worth 50 TAO: half of the full stake.
+        rows = await scores(50_000 * 10**9)
+        self.assertEqual({k: int(v) for k, v in rows[other.hotkey].items() if k != "hotkey"}, {
+            "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "traffic_reward_wei": 4800,
+            "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4800})
+        mine = rows[self.miner.hotkey]
+        self.assertEqual((mine["relay_gas_wei"], mine["relay_reward_wei"]), ("10000", "6000"))
+        self.assertEqual((mine["traffic_fees_wei"], mine["traffic_gas_wei"]), ("500", "0"))
+        # Stake beyond the limit earns no more. The limit is configurable.
+        self.assertEqual((await scores(10**18))[self.miner.hotkey]["relay_reward_wei"], "12000")
+        rows = await scores(5 * 10**9, relay_full_stake_tao=Decimal("0.01"))
+        self.assertEqual(rows[self.miner.hotkey]["relay_reward_wei"], "6000")
+        await self.db.execute("UPDATE relay_operators SET paused=true")
+        self.assertEqual((await scores(10**18))[self.miner.hotkey]["relay_reward_wei"], "0")
 
     async def test_validator_permit_access(self):
         await self.refresh(Node(self.answers))
