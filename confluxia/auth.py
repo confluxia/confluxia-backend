@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .config import EvmAddress, Settings, hotkey_public_key
 
-Purpose = Literal["attach_address", "list_addresses", "validator_weights"]
+Purpose = Literal["attach_address", "list_addresses", "validator_weights", "relay_poll", "miner_status"]
 CHALLENGE_LIFETIME_SECONDS = 300
 ZERO_ADDRESS = "0x" + "0" * 40
 
@@ -31,11 +31,11 @@ class ChallengeRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_address_scope(self):
-        if self.purpose == "attach_address":
+        if self.purpose in ("attach_address", "relay_poll"):
             if self.evm_address is None or self.evm_address.lower() == ZERO_ADDRESS:
-                raise ValueError("A nonzero EVM address is required to attach a wallet")
+                raise ValueError("A nonzero EVM address is required")
         elif self.evm_address is not None:
-            raise ValueError("Only attachment challenges accept an EVM address")
+            raise ValueError("Only attachment and relay challenges accept an EVM address")
         return self
 
 
@@ -69,14 +69,23 @@ def challenge_message(challenge) -> str:
     ))
 
 
-def require_validator(settings: Settings, hotkey: str) -> None:
-    if hotkey not in settings.validator_hotkeys:
+async def require_validator(connection, settings: Settings, hotkey: str) -> None:
+    allowed = hotkey in settings.validator_hotkeys
+    if not allowed and settings.validator_permit_access:
+        # Same freshness limit as three missed metagraph refreshes, so a lost permit expires.
+        allowed = await connection.fetchval(
+            """SELECT EXISTS (SELECT FROM chain_state, jsonb_array_elements(data->'neurons') n
+               WHERE chain_id=$1 AND name='metagraph' AND block_time > now() - interval '15 minutes'
+                 AND n->>'hotkey'=$2 AND (n->>'validator_permit')::boolean)""",
+            settings.chain_id, hotkey,
+        )
+    if not allowed:
         raise HTTPException(403, "Validator access denied")
 
 
 async def issue_challenge(connection, settings: Settings, request: ChallengeRequest) -> ChallengeResponse:
     if request.purpose == "validator_weights":
-        require_validator(settings, request.hotkey)
+        await require_validator(connection, settings, request.hotkey)
     await connection.execute("DELETE FROM auth_challenges WHERE expires_at <= statement_timestamp()")
     address = request.evm_address.lower() if request.evm_address else None
     challenge = await connection.fetchrow(
@@ -103,7 +112,7 @@ async def consume_challenge(connection, settings: Settings, purpose: Purpose, pr
 
     hotkey = challenge["hotkey"]
     if purpose == "validator_weights":
-        require_validator(settings, hotkey)
+        await require_validator(connection, settings, hotkey)
 
     message = challenge_message(challenge).encode("utf-8")
     try:

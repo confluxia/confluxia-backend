@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import logging
 from collections import defaultdict
@@ -13,11 +14,13 @@ from .abi import unpack
 from .native import NativeReader
 from .config import IndexerSettings, load_contracts
 from .db import initialize_schema
+from .state import StateReader
 
 logger = logging.getLogger(__name__)
 DEPOSIT = keccak(text="Deposit(bytes32,uint32,uint256)")
 WITHDRAWAL = keccak(text="Withdrawal(address,bytes32,address,uint256)")
 DENOMINATION_SELECTOR = keccak(text="denomination()")[:4]
+NETUID_SELECTOR = keccak(text="NETUID()")[:4]
 
 
 class ChainChanged(RuntimeError):
@@ -62,9 +65,19 @@ class Indexer:
         self.chain_id = settings.chain_id
         self.native = NativeReader(self.request, self.contracts)
         self.concurrency = asyncio.Semaphore(settings.rpc_concurrency)
+        self.next_request = 0.0
+        self.state = StateReader(
+            self.request, self.contracts, self.chain_id, settings.netuid, settings.metagraph_blocks,
+        )
 
     async def request(self, method, *args, **kwargs):
         async with self.concurrency:
+            if self.settings.rpc_rate:
+                # Stay below the proxy's request limit while catching up.
+                now = asyncio.get_running_loop().time()
+                wait = max(0.0, self.next_request - now)
+                self.next_request = now + wait + 1 / self.settings.rpc_rate
+                await asyncio.sleep(wait)
             return await method(*args, **kwargs)
 
     async def get_logs(self, eth, first: int, last: int):
@@ -105,9 +118,17 @@ class Indexer:
             else:
                 high = middle - 1
 
-        await connection.execute(
-            "DELETE FROM indexed_blocks WHERE chain_id = $1 AND number > $2", self.chain_id, high,
-        )
+        async with connection.transaction():
+            await connection.execute("""UPDATE relay_jobs j SET state='quarantined',settled=NULL
+                FROM contract_transactions t WHERE t.chain_id=$1 AND t.block_number>$2
+                AND t.tx_hash=j.tx AND j.state='finalized'""", self.chain_id, high)
+            await connection.execute(
+                "DELETE FROM indexed_blocks WHERE chain_id = $1 AND number > $2", self.chain_id, high,
+            )
+            for table in ("chain_state", "operator_state"):
+                await connection.execute(
+                    f"DELETE FROM {table} WHERE chain_id = $1 AND block_number > $2", self.chain_id, high,
+                )
         logger.warning("Chain reorganized. Removed indexed blocks after %s", high)
 
     async def receipts(self, eth, candidates):
@@ -251,7 +272,7 @@ class Indexer:
             "SELECT deployment_fingerprint FROM indexed_chains WHERE chain_id = $1", self.chain_id,
         )
         if existing != self.fingerprint:
-            raise IndexerConfigurationError("Deployment config changed. Use a fresh index for the new contract history")
+            raise IndexerConfigurationError("Deployment config changed. Stop the indexer and run confluxia.indexer --reindex once")
 
         denominations = {}
         for contract in self.contracts.values():
@@ -263,10 +284,17 @@ class Indexer:
                     raise IndexerConfigurationError(f"Invalid pool denomination for {contract.address}")
                 denominations[contract.address] = int.from_bytes(result, "big")
 
+        if self.state.manager:
+            result = await self.request(eth.call, {
+                "to": to_checksum_address(self.state.manager), "data": NETUID_SELECTOR,
+            })
+            if int.from_bytes(result, "big") != self.settings.netuid:
+                raise IndexerConfigurationError("The relayer manager uses a different subnet than NETUID")
+
         while True:
             head = (await eth.get_block("finalized"))["number"]
             tip = await connection.fetchrow(
-                """SELECT number, hash FROM indexed_blocks
+                """SELECT number, hash, block_time FROM indexed_blocks
                    WHERE chain_id = $1 ORDER BY number DESC LIMIT 1""",
                 self.chain_id,
             )
@@ -282,7 +310,11 @@ class Indexer:
             if tip is None and head >= first:
                 first = await self.available_start(eth, head)
             last = min(first + self.settings.batch_size - 1, head - self.settings.confirmations)
+            from .settlement import reconcile
+            await reconcile(connection, self.chain_id)
             if first > last:
+                if tip is not None:
+                    await self.refresh_state(connection, eth, tip)
                 await asyncio.sleep(self.settings.poll_seconds)
                 continue
 
@@ -292,6 +324,33 @@ class Indexer:
             except ChainChanged:
                 logger.info("Chain changed during remote reads. Retrying from the last committed block.")
                 await asyncio.sleep(self.settings.poll_seconds)
+
+    async def refresh_state(self, connection, eth, tip) -> None:
+        if await connection.fetchval(
+            "SELECT block_number FROM chain_state WHERE chain_id=$1 AND name='pools'", self.chain_id,
+        ) == tip["number"]:
+            return
+        try:
+            await self.state.refresh(connection, eth, tip["number"], tip["block_time"])
+        except Exception:
+            # Events matter more than current state. Readers reject state that stays stale.
+            logger.exception("Could not refresh contract state at block %s", tip["number"])
+
+    async def reindex(self) -> None:
+        """Drop indexed chain data for a new deployment. Linked wallets and relay jobs are kept."""
+        connection = await asyncpg.connect(self.settings.database_url)
+        try:
+            await initialize_schema(connection)
+            if not await connection.fetchval(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", f"confluxia-indexer:{self.chain_id}",
+            ):
+                raise SystemExit("Stop the running indexer first")
+            async with connection.transaction():
+                for table in ("indexed_blocks", "chain_state", "operator_state", "indexed_chains"):
+                    await connection.execute(f"DELETE FROM {table} WHERE chain_id=$1", self.chain_id)
+        finally:
+            await connection.close()
+        logger.info("Cleared the index for chain %s", self.chain_id)
 
     async def available_start(self, eth, head):
         """Locate the first retained Substrate height after warp sync or pruning."""
@@ -339,4 +398,7 @@ class Indexer:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(Indexer(IndexerSettings()).run())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reindex", action="store_true", help="clear indexed chain data for a new deployment, then exit")
+    indexer = Indexer(IndexerSettings())
+    asyncio.run(indexer.reindex() if parser.parse_args().reindex else indexer.run())

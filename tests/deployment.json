@@ -1,0 +1,42 @@
+[
+  {
+    "address": "0xFa8AA2eE3c5B8Ff7bc8f7AD2aB09BB1A3508e048",
+    "start_block": 8646601,
+    "trading_pool": false
+  },
+  {
+    "address": "0x2d82106456049E8Bb3798E44547C423304998d00",
+    "start_block": 8646602,
+    "trading_pool": false
+  },
+  {
+    "address": "0x8AD8A2F007c9b32bF02B89bBeeEd6D08a9D0D15E",
+    "start_block": 8658960,
+    "trading_pool": false
+  },
+  {
+    "address": "0xd65CF68D25d5885c74a016AB12EB3c1956437D7D",
+    "start_block": 8658966,
+    "trading_pool": true
+  },
+  {
+    "address": "0xA71E2F77e5Cd3229ed07F35e518De93D1Cd81A3f",
+    "start_block": 8658967,
+    "trading_pool": true
+  },
+  {
+    "address": "0x5E7cbEd4A0e2f7Da079ae0212B934bfBa803E24D",
+    "start_block": 8658968,
+    "trading_pool": true
+  },
+  {
+    "address": "0x50933430A73DbEE7E0614f06E0B634ad43a18347",
+    "start_block": 8658969,
+    "trading_pool": true
+  },
+  {
+    "address": "0x34f6cf7390e4220f7C47D344bcd9E1351f92902A",
+    "start_block": 8658969,
+    "trading_pool": true
+  }
+]

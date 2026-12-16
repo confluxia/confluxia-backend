@@ -1,0 +1,132 @@
+import json
+import os
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch, AsyncMock
+from uuid import uuid4
+
+import asyncpg
+from test_backend import Signer
+from confluxia.freezer import evidence, confirms
+from eth_abi import encode
+from eth_utils import keccak
+from eth_account.messages import encode_defunct
+from fastapi.testclient import TestClient
+
+from confluxia.api import create_app
+from confluxia.config import Settings
+from confluxia.db import initialize_schema
+from confluxia.relay import message, pools
+from confluxia.settlement import reconcile
+
+URL = os.getenv('TEST_DATABASE_URL')
+CONTRACTS = Path(__file__).with_name('contracts.json')
+
+
+@asynccontextmanager
+async def rpc(_):
+    yield AsyncMock()
+
+
+@unittest.skipUnless(URL, 'Postgres required')
+class RelayTest(unittest.IsolatedAsyncioTestCase):
+    async def test_reserve_release_settle(self):
+        await self.relay(945, 727)
+
+    async def test_other_chain_and_subnet(self):
+        await self.relay(964, 42)
+
+    async def relay(self, chain, netuid):
+        db = await asyncpg.connect(URL)
+        self.addAsyncCleanup(db.close)
+        schema = 'test_' + uuid4().hex
+        await db.execute(f'CREATE SCHEMA {schema}')
+        self.addAsyncCleanup(db.execute, f'DROP SCHEMA {schema} CASCADE')
+        await db.execute(f'SET search_path={schema}')
+        await initialize_schema(db)
+        manager, recipient = '0x'+'01'*20, '0x'+'02'*20
+        miner, validator = Signer(), Signer()
+        wallet = miner.wallet
+        op = wallet.address.lower()
+        await db.execute(f"""INSERT INTO indexed_chains VALUES({chain},'');
+            INSERT INTO indexed_blocks VALUES({chain},1,'',now())""")
+        cfg = Settings(database_url=URL+('&' if '?' in URL else '?')+'search_path='+schema,
+                       auth_audience='https://test', relay_manager=manager, validator_hotkeys={validator.hotkey},
+                       chain_id=chain, netuid=netuid, contracts_file=CONTRACTS)
+        pool = sorted(pools(cfg.contracts_file))[0]
+        async def put(name, data, age=0):
+            await db.execute("""INSERT INTO chain_state VALUES($1,$2,1,now()-make_interval(secs=>$4),$3)
+                ON CONFLICT(chain_id,name) DO UPDATE SET block_time=EXCLUDED.block_time,data=EXCLUDED.data""",
+                             chain, name, json.dumps(data), age)
+        async def stake(capacity, uid=3):
+            await db.execute("""INSERT INTO operator_state VALUES($1,$2,1,1,1,$3,0,NULL,0,$4)
+                ON CONFLICT(chain_id,operator) DO UPDATE SET capacity_wei=$3,uid=$4""", chain, op, capacity, uid)
+        state = dict(address=manager, netuid=netuid)
+        await put('manager', state)
+        await put('pools', {pool: dict(manager=manager, denomination_wei=str(10**18))})
+        await put('metagraph', dict(neurons=[dict(uid=3, hotkey=miner.hotkey, validator_permit=False)]))
+        await stake(10**18)
+        with (TestClient(create_app(cfg)) as client, patch('confluxia.relay.open_rpc',rpc),
+              patch('confluxia.relay.head',return_value=1)):
+            def post(path, **args):
+                return client.post('/v1/relay/'+path,json=args)
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code,403)
+            client.post('/v1/miner/addresses',json=miner.proof(client,'attach_address',True)).raise_for_status()
+            for setup, code in [((10**18, None), 409), ((0, 3), 409)]:
+                await stake(*setup)
+                self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, code)
+            await stake(10**18)
+            await put('manager', state, age=600)
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 503)
+            await put('manager', dict(state, address='0x'+'09'*20))
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 503)
+            await put('manager', state)
+            signed_poll = miner.proof(client,'relay_poll',True)
+            self.assertIsNone(post('poll',**signed_poll).json())
+            self.assertEqual(post('poll',**signed_poll).status_code,401)
+            q = post('quote',pool=pool,recipient=recipient).json()
+            self.assertEqual(q['fee'],str(5*10**14))
+            self.assertEqual(post('quote',pool=pool,recipient=recipient).status_code,503)
+            n = '0x'+'ab'*32
+            self.assertEqual(post('proof',token=q['token'],nullifier=n,root=n,proof='0x'+'00'*256).status_code,200)
+            j = await db.fetchrow('SELECT * FROM relay_jobs')
+            self.assertEqual(post('poll',**miner.proof(client,'relay_poll',True)).json()['id'],str(j['id']))
+            sig = wallet.sign_message(encode_defunct(text=message(j,recipient,chain)))
+            body = dict(id=str(j['id']),recipient=recipient,signature='0x'+bytes(sig.signature).hex())
+            self.assertEqual(post('accept',**body).json()['calldata'],'0x'+j['calldata'].hex())
+            self.assertEqual(post('accept',**body).status_code,409)
+            await db.execute("""INSERT INTO contract_transactions(chain_id,tx_hash,block_number,tx_index,
+                sender,destination,selector,value_wei,successful,gas_used,calldata)
+                VALUES($4,'x',1,0,$1,$2,'',0,true,50000,$3)""",op,pool,j['calldata'],chain)
+            await db.execute("""INSERT INTO contract_logs VALUES($3,'x',0,$1,'{}','','Withdrawal',$2)""",
+                             pool,json.dumps(dict(nullifierHash=n,to=recipient,relayer=op,fee=q['fee'])),chain)
+            await db.execute("""INSERT INTO contract_logs VALUES($3,'x',1,$1,'{}','','ProtocolFeeAccrued',$2)""",
+                             manager,json.dumps(dict(source=pool,amount='17')),chain)
+            await reconcile(db,chain)
+            await reconcile(db,chain)
+            self.assertEqual(post('status',token=q['token']).json()['state'],'finalized')
+            scores = post('weights',**validator.proof(client,'validator_weights')).json()
+            self.assertEqual(scores,dict(chain_id=chain,netuid=netuid,metagraph_block=1,
+                                         items=[dict(hotkey=miner.hotkey,fee_wei=q['fee'],uid=3)]))
+            settled = dict(await db.fetchrow('SELECT * FROM relay_jobs'))
+            self.assertIsNone(evidence(settled,cfg))
+            other = '0x'+'03'*20
+            settled.update(conflict_recipient=other,conflict=body['signature'])
+            self.assertIsNone(evidence(settled,cfg))
+            signed = wallet.sign_message(encode_defunct(text=message(j,other,chain)))
+            settled['conflict']='0x'+bytes(signed.signature).hex()
+            self.assertEqual(len(evidence(settled,cfg)),32)
+            log = dict(address=pool,topics=[keccak(text='Withdrawal(address,bytes32,address,uint256)'),bytes(32)],
+                       data=encode(['address','bytes32','uint256'],[other,bytes.fromhex(n[2:]),int(q['fee'])]))
+            receipt = {'status':1,'to':pool,'from':op,'logs':[log]}
+            self.assertTrue(confirms(settled,receipt))
+            receipt['from']=other
+            self.assertFalse(confirms(settled,receipt))
+            totals=client.get('/v1/relay/totals').json()
+            self.assertEqual(totals,dict(netuid=netuid,jobs=1,volume=str(10**18),relay=q['fee'],protocol='17'))
+            abandoned=post('quote',pool=pool,recipient=recipient).json()
+            await db.execute("UPDATE relay_jobs SET deadline=now()-interval '5 minutes' WHERE state='quoted'")
+            await reconcile(db,chain)
+            self.assertEqual(post('status',token=abandoned['token']).json()['state'],'expired')
+            self.assertEqual(post('quote',pool=pool,recipient=recipient).status_code,200)

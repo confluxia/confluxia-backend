@@ -1,0 +1,247 @@
+"""Relay queue for the configured chain and subnet. Nothing here holds a transaction signing key."""
+import hashlib
+import secrets
+import time
+from functools import lru_cache
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import asyncpg
+from eth_abi import decode
+from eth_account import Account
+from eth_account.messages import encode_defunct
+from eth_utils import keccak, to_checksum_address
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+from web3.exceptions import ContractLogicError
+
+from .abi import calldata
+from .auth import SignedAttachment, SignedChallenge, consume_challenge
+from .config import EvmAddress, load_contracts
+from .indexer import open_rpc
+from .views import load_state
+
+WITHDRAW = 'withdraw(bytes,bytes32,bytes32,address,address,uint256,uint256)'
+BPS = 5
+
+
+class Quote(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    pool: EvmAddress
+    recipient: EvmAddress
+
+
+class Ticket(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    token: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class Proof(Ticket):
+    proof: str = Field(pattern=r'^0x[a-fA-F0-9]{512}$')
+    root: str = Field(pattern=r'^0x[a-fA-F0-9]{64}$')
+    nullifier: str = Field(pattern=r'^0x[a-fA-F0-9]{64}$')
+
+
+class Acceptance(BaseModel):
+    id: UUID
+    recipient: EvmAddress
+    signature: str = Field(pattern=r'^0x[a-fA-F0-9]{130}$')
+
+
+@lru_cache
+def pools(path: Path):
+    return frozenset(k for k, v in load_contracts(path)[0].items() if v.trading_pool)
+
+
+def ticket(token):
+    return hashlib.sha256(token.encode()).digest()
+
+
+def message(job, recipient, chain_id):
+    return '|'.join(('Confluxia relay v1', str(chain_id), job['manager'], str(job['id']), job['pool'],
+                     job['nullifier'], recipient.lower(), job['operator'], str(job['fee']),
+                     str(int(job['deadline'].timestamp())), job['digest'].hex()))
+
+
+def check(ok, detail='Relay unavailable', status=409):
+    if not ok:
+        raise HTTPException(status, detail)
+
+
+async def head(w, chain_id):
+    check(await w.eth.chain_id == chain_id, status=503)
+    block = await w.eth.get_block('finalized')
+    check(-30 <= time.time() - block.timestamp <= 120, 'Stale chain', 503)
+    return block.number
+
+
+async def read(w, block, address, sig, *args, types=('uint256',)):
+    raw = await w.eth.call({'to': to_checksum_address(address), 'data': calldata(sig, *args)}, block)
+    return decode(types, raw)[0]
+
+
+async def current_manager(db, cfg):
+    """Confirm that the indexer is following this manager and its stored state is recent."""
+    state = await load_state(db, cfg.chain_id, 'manager', fresh=True)
+    check(state['address'] == cfg.relay_manager.lower() and state['netuid'] == cfg.netuid,
+          'Incorrect relayer manager', 503)
+
+
+async def available(db, chain_id, manager, operator):
+    """Unreserved collateral at the latest indexed block, or -1 if unregistered or without usable stake."""
+    capacity = await db.fetchval("""SELECT capacity_wei FROM operator_state
+        WHERE chain_id=$1 AND operator=$2 AND uid IS NOT NULL""", chain_id, operator)
+    if not capacity:
+        return -1
+    reserved = await db.fetchval("""SELECT coalesce(sum(amount),0) FROM relay_jobs
+        WHERE manager=$1 AND operator=$2 AND state IN ('quoted','ready','accepted')
+        """, manager, operator)
+    return int(capacity) - int(reserved)
+
+
+async def fresh(db, chain_id):
+    check(await db.fetchval("""SELECT block_time > now()-interval '120 seconds'
+        FROM indexed_blocks WHERE chain_id=$1 ORDER BY number DESC LIMIT 1""", chain_id), 'Indexer behind', 503)
+
+
+def register(app, connection, settings):
+    def enabled(cfg=Depends(settings)):
+        check(cfg.relay_manager, 'Relays disabled', 503)
+        return cfg
+
+    @app.get('/v1/relay')
+    async def info(cfg=Depends(settings)):
+        return dict(enabled=bool(cfg.relay_manager), netuid=cfg.netuid, fee_bps=BPS)
+
+    @app.get('/v1/relay/totals')
+    async def totals(db=Depends(connection), cfg=Depends(enabled)):
+        await fresh(db, cfg.chain_id)
+        row = await db.fetchrow("""SELECT count(*) AS jobs, coalesce(sum(amount),0)::text AS volume,
+            coalesce(sum(fee),0)::text AS relay, coalesce(sum(protocol_fee),0)::text AS protocol
+            FROM relay_jobs WHERE manager=$1 AND state='finalized' AND settled>now()-interval '24 hours'""",
+                                cfg.relay_manager.lower())
+        return dict(netuid=cfg.netuid, **row)
+
+    @app.post('/v1/relay/poll')
+    async def poll(body: SignedAttachment, db=Depends(connection), cfg=Depends(enabled)):
+        auth = await consume_challenge(db, cfg, 'relay_poll', body)
+        op, key, manager = auth['evm_address'], auth['hotkey'], cfg.relay_manager.lower()
+        check(await db.fetchval('SELECT 1 FROM miner_addresses WHERE chain_id=$3 AND evm_address=$1 AND hotkey=$2',
+                                op, key, cfg.chain_id), 'Link operator first', 403)
+        await current_manager(db, cfg)
+        async with db.transaction():
+            row = await db.fetchrow("""INSERT INTO relay_operators(manager,operator,hotkey)
+                VALUES($1,$2,$3) ON CONFLICT(manager,operator) DO UPDATE SET seen=now()
+                RETURNING *""", manager, op, key)
+            check(not row['paused'] and row['hotkey'] == key, 'Paused', 403)
+            check(await available(db, cfg.chain_id, manager, op) >= 0, 'Registration or stake required')
+            job = await db.fetchrow("""SELECT * FROM relay_jobs WHERE manager=$1 AND operator=$2
+                AND state='ready' AND deadline>clock_timestamp()+interval '15 seconds'
+                ORDER BY created LIMIT 1""", manager, op)
+            if not job:
+                return None
+            return dict(id=str(job['id']), pool=job['pool'], recipient=job['recipient'],
+                        nullifier=job['nullifier'], digest=job['digest'].hex(), fee=str(job['fee']),
+                        deadline=int(job['deadline'].timestamp()), manager=manager)
+
+    @app.post('/v1/relay/quote')
+    async def quote(body: Quote, db=Depends(connection), cfg=Depends(enabled)):
+        pool, recipient, manager = body.pool.lower(), body.recipient.lower(), cfg.relay_manager.lower()
+        check(pool in pools(cfg.contracts_file) and int(recipient, 16), 'Invalid pool or recipient', 422)
+        await current_manager(db, cfg)
+        state = (await load_state(db, cfg.chain_id, 'pools', fresh=True)).get(pool)
+        check(state and state['manager'] == manager, 'Pool uses another manager', 503)
+        async with db.transaction():
+            amount = int(state['denomination_wei'])
+            check(amount > 0, 'Invalid pool denomination', 503)
+            fee = amount * BPS // 10000
+            candidates = await db.fetch("""SELECT * FROM relay_operators WHERE manager=$1 AND NOT paused
+                AND seen>now()-interval '30 seconds' AND operator<>$2 ORDER BY random() LIMIT 8""",
+                                        manager, recipient)
+            for miner in candidates:
+                op, key = miner['operator'], miner['hotkey']
+                if not await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
+                        AND NOT paused FOR UPDATE SKIP LOCKED""", manager, op):
+                    continue
+                if await available(db, cfg.chain_id, manager, op) < amount:
+                    continue
+                token = secrets.token_hex(32)
+                await db.execute("""INSERT INTO relay_jobs
+                    (id,ticket,manager,operator,hotkey,pool,recipient,amount,fee)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+                    uuid4(), ticket(token), manager, op, key, pool, recipient, amount, fee)
+                return dict(token=token, operator=op, fee=str(fee))
+            raise HTTPException(503, 'No miner with available collateral')
+
+    @app.post('/v1/relay/proof')
+    async def submit(body: Proof, db=Depends(connection), cfg=Depends(enabled)):
+        async with db.transaction(), open_rpc(cfg.rpc_url) as w:
+            j = await db.fetchrow("""SELECT * FROM relay_jobs WHERE ticket=$1 AND manager=$2 AND state='quoted'
+                AND deadline>clock_timestamp() FOR UPDATE""", ticket(body.token), cfg.relay_manager.lower())
+            check(j, 'Expired or invalid quote')
+            data = calldata(WITHDRAW, *[bytes.fromhex(x[2:]) for x in (body.proof, body.root, body.nullifier)],
+                            j['recipient'], j['operator'], int(j['fee']), 0)
+            try:
+                await w.eth.call({'to': to_checksum_address(j['pool']), 'from': to_checksum_address(j['operator']),
+                                  'data': data}, await head(w, cfg.chain_id))
+            except ContractLogicError:
+                raise HTTPException(422, 'Invalid or spent withdrawal') from None
+            try:
+                check(await db.fetchval("""UPDATE relay_jobs SET state='ready', nullifier=$2,calldata=$3,digest=$4
+                    WHERE id=$1 AND deadline>clock_timestamp() RETURNING true""",
+                    j['id'], body.nullifier.lower(), data, keccak(data)))
+            except asyncpg.UniqueViolationError:
+                raise HTTPException(409, 'Duplicate withdrawal') from None
+        return dict(state='ready')
+
+    @app.post('/v1/relay/accept')
+    async def accept(body: Acceptance, db=Depends(connection), cfg=Depends(enabled)):
+        async with db.transaction():
+            manager = cfg.relay_manager.lower()
+            j = await db.fetchrow("""SELECT * FROM relay_jobs WHERE manager=$1 AND id=$2
+                AND state IN ('ready','accepted','quarantined') FOR UPDATE""", manager, body.id)
+            check(j)
+            try:
+                signer = Account.recover_message(encode_defunct(text=message(j, body.recipient, cfg.chain_id)),
+                                                 signature=body.signature)
+            except Exception:
+                raise HTTPException(403, 'Invalid signature') from None
+            check(signer.lower() == j['operator'], 'Wrong operator', 403)
+            op = j['operator']
+            if body.recipient.lower() != j['recipient']:
+                check(j['acceptance'] and not j['conflict'], 'Incorrect or duplicate conflict')
+                await db.execute("""UPDATE relay_jobs SET conflict=$2,conflict_recipient=$3 WHERE id=$1""",
+                                 body.id, body.signature, body.recipient.lower())
+                await db.execute('UPDATE relay_operators SET paused=true WHERE manager=$1 AND operator=$2', manager, op)
+                return dict(state='quarantined')
+            check(j['state'] == 'ready')
+            await current_manager(db, cfg)
+            check(await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
+                AND NOT paused FOR UPDATE""", manager, op))
+            check(await available(db, cfg.chain_id, manager, op) >= 0)
+            check(await db.fetchval("""UPDATE relay_jobs SET state='accepted',acceptance=$2
+                WHERE id=$1 AND deadline>clock_timestamp()+interval '10 seconds' RETURNING true""",
+                body.id, body.signature))
+            return dict(calldata='0x'+j['calldata'].hex())
+
+    @app.post('/v1/relay/status')
+    async def status(body: Ticket, db=Depends(connection), cfg=Depends(enabled)):
+        j = await db.fetchrow("""SELECT state,tx FROM relay_jobs WHERE ticket=$1 AND manager=$2""",
+                              ticket(body.token), cfg.relay_manager.lower())
+        check(j, status=404)
+        return dict(state=j['state'], tx='0x'+j['tx'].hex() if j['tx'] else None)
+
+    @app.post('/v1/relay/weights')
+    async def weights(body: SignedChallenge, db=Depends(connection), cfg=Depends(enabled)):
+        await consume_challenge(db, cfg, 'validator_weights', body)
+        await fresh(db, cfg.chain_id)
+        rows = await db.fetch("""SELECT j.hotkey,sum(j.fee)::text AS fee_wei FROM relay_jobs j
+            JOIN relay_operators o USING(manager,operator)
+            WHERE manager=$1 AND NOT paused AND state='finalized' AND settled>now()-interval '24 hours'
+            AND fee=amount*5/10000 AND NOT EXISTS (SELECT 1 FROM miner_addresses m
+            WHERE m.chain_id=$2 AND m.hotkey=j.hotkey AND m.evm_address=j.recipient)
+            GROUP BY j.hotkey ORDER BY j.hotkey""", cfg.relay_manager.lower(), cfg.chain_id)
+        graph = await load_state(db, cfg.chain_id, 'metagraph')
+        uids = {n['hotkey']: n['uid'] for n in graph['neurons']}
+        return dict(chain_id=cfg.chain_id, netuid=cfg.netuid, metagraph_block=graph['block_number'],
+                    items=[dict(r, uid=uids.get(r['hotkey'])) for r in rows])

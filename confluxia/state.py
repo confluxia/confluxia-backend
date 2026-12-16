@@ -1,0 +1,284 @@
+"""Copy current contract and subnet state into PostgreSQL so that API requests never reach the node.
+
+Everything is read at one finalized block with batched eth_call requests. History
+(deposits, withdrawals, fee changes) comes from the indexed events instead.
+"""
+import json
+import logging
+from hashlib import blake2b
+
+from eth_abi import decode
+from eth_utils import keccak, to_checksum_address
+from scalecodec.utils.ss58 import ss58_encode
+
+from .abi import calldata
+from .config import hotkey_public_key
+
+logger = logging.getLogger(__name__)
+BATCH = 500
+
+
+def precompile(index):
+    return "0x" + index.zfill(40)
+
+
+METAGRAPH, SUBNET, NEURON = precompile("802"), precompile("803"), precompile("804")
+ALPHA, BALANCE = precompile("808"), precompile("80e")
+ADMIN_ROLE, FREEZER_ROLE = bytes(32), keccak(text="FREEZER_ROLE")
+
+MANAGER_FIELDS = {
+    "netuid": "NETUID()(uint16)",
+    "delegate": "delegate()(bytes32)",
+    "withdrawal_fee_bps": "withdrawalFeeBps()(uint16)",
+    "max_withdrawal_fee_bps": "MAX_WITHDRAWAL_FEE_BPS()(uint16)",
+    "withdrawal_fee_delay": "WITHDRAWAL_FEE_DELAY()(uint64)",
+    "execution_window": "EXECUTION_WINDOW()(uint64)",
+    "max_freeze": "MAX_FREEZE()(uint64)",
+    "settlement_unit": "settlementUnit()(uint256)",
+    "treasury": "feeTreasury()(address)",
+    "accrued_fees_wei": "accruedProtocolFees()(uint256)",
+    "surplus_wei": "surplusTao()(uint256)",
+    "total_shares": "totalShares()(uint256)",
+    "recorded_custody_rao": "recordedCustody()(uint256)",
+    "exit_delay": "exitDelay()(uint64)",
+    "pending_fee": "pendingWithdrawalFeeUpdate()(uint16,uint64)",
+    "pending_exit_delay": "pendingExitDelay()(uint64,uint64)",
+    "pending_delegate": "pendingDelegateUpdate()(bytes32,uint64)",
+}
+POOL_FIELDS = {
+    "manager": "feeManager()(address)",
+    "denomination_wei": "denomination()(uint256)",
+    "levels": "levels()(uint32)",
+    "next_index": "nextIndex()(uint32)",
+    "last_root": "getLastRoot()(bytes32)",
+    "zero_value": "ZERO_VALUE()(uint256)",
+}
+OPERATOR_FIELDS = {
+    "shares": "shares(address)(uint256)",
+    "unlock_at": "unlockAt(address)(uint256)",
+    "evidence": "frozen(address)(bytes32)",
+    "frozen_at": "frozenAt(address)(uint256)",
+}
+PRICE_FIELDS = {
+    "alpha_price_wei": "getAlphaPrice(uint16)(uint256)",
+    "moving_alpha_price_wei": "getMovingAlphaPrice(uint16)(uint256)",
+    "tao_in_pool_rao": "getTaoInPool(uint16)(uint64)",
+    "alpha_in_pool_rao": "getAlphaInPool(uint16)(uint64)",
+    "alpha_out_pool_rao": "getAlphaOutPool(uint16)(uint64)",
+}
+SUBNET_FIELDS = {
+    "min_allowed_weights": "getMinAllowedWeights(uint16)(uint16)",
+    "max_weight_limit": "getMaxWeightLimit(uint16)(uint16)",
+    "weights_rate_limit": "getWeightsSetRateLimit(uint16)(uint64)",
+    "weights_version_key": "getWeightsVersionKey(uint16)(uint64)",
+    "commit_reveal_enabled": "getCommitRevealWeightsEnabled(uint16)(bool)",
+    "commit_reveal_interval": "getCommitRevealWeightsInterval(uint16)(uint64)",
+    "activity_cutoff": "getActivityCutoff(uint16)(uint16)",
+    "immunity_period": "getImmunityPeriod(uint16)(uint16)",
+}
+NEURON_FIELDS = {
+    "hotkey": "getHotkey(uint16,uint16)(bytes32)",
+    "coldkey": "getColdkey(uint16,uint16)(bytes32)",
+    "stake_rao": "getStake(uint16,uint16)(uint64)",
+    "emission_rao": "getEmission(uint16,uint16)(uint64)",
+    "incentive": "getIncentive(uint16,uint16)(uint16)",
+    "dividends": "getDividends(uint16,uint16)(uint16)",
+    "consensus": "getConsensus(uint16,uint16)(uint16)",
+    "validator_trust": "getVtrust(uint16,uint16)(uint16)",
+    "validator_permit": "getValidatorStatus(uint16,uint16)(bool)",
+    "active": "getIsActive(uint16,uint16)(bool)",
+    "last_update": "getLastUpdate(uint16,uint16)(uint64)",
+}
+
+
+class CallFailed(RuntimeError):
+    pass
+
+
+class Calls:
+    """Collect eth_calls, then send them together. Each add() returns a key into the results."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, target, signature, *args, optional=False):
+        end = signature.index(")") + 1
+        method, returns = signature[:end], signature[end + 1:-1].split(",")
+        self.items.append((target, method, args, returns, optional))
+        return len(self.items) - 1
+
+    def group(self, target, fields, *args, optional=False):
+        return {name: self.add(target, signature, *args, optional=optional) for name, signature in fields.items()}
+
+    async def send(self, request, eth, block):
+        results = []
+        for offset in range(0, len(self.items), BATCH):
+            items = self.items[offset:offset + BATCH]
+            replies = await request(eth.w3.provider.make_batch_request, [
+                ("eth_call", [{"to": to_checksum_address(target), "data": "0x" + calldata(method, *args).hex()}, hex(block)])
+                for target, method, args, _, _ in items
+            ])
+            if not isinstance(replies, list) or len(replies) != len(items):
+                raise CallFailed(f"Batch request failed: {str(replies)[:200]}")
+            for (target, method, _, returns, optional), reply in zip(items, replies, strict=True):
+                raw = reply.get("result")
+                if raw in (None, "0x"):
+                    if not optional:
+                        raise CallFailed(f"{method} on {target} failed: {str(reply.get('error'))[:200]}")
+                    results.append(None)
+                    continue
+                values = decode(returns, bytes.fromhex(raw[2:]) if isinstance(raw, str) else bytes(raw))
+                results.append(values[0] if len(returns) == 1 else values)
+        return results
+
+
+def native_account(address: str) -> bytes:
+    """Account that holds an EVM address's TAO. Same result as the 0x80c precompile."""
+    return blake2b(b"evm:" + bytes.fromhex(address[2:]), digest_size=32).digest()
+
+
+def ss58(key: bytes) -> str | None:
+    return ss58_encode(key, ss58_format=42) if any(key) else None
+
+
+def hex32(value: bytes) -> str | None:
+    return "0x" + value.hex() if any(value) else None
+
+
+def amounts(row: dict) -> dict:
+    """Amounts exceed the integers that JavaScript clients can parse, so they are decimal strings."""
+    return {
+        key: str(value) if type(value) is int and key.endswith(("_wei", "_rao", "_shares", "_value")) else value
+        for key, value in row.items()
+    }
+
+
+class StateReader:
+    def __init__(self, request, contracts, chain_id, netuid, metagraph_blocks):
+        self.request = request
+        self.chain_id = chain_id
+        self.netuid = netuid
+        self.metagraph_blocks = metagraph_blocks
+        self.pools = [c.address for c in contracts.values() if c.trading_pool]
+        self.manager = next((c.address for c in contracts.values() if c.relayer_manager), None)
+        self.warned = None
+
+    async def operators(self, connection):
+        """Addresses whose latest position event is a stake, with the hotkey they linked privately."""
+        return await connection.fetch(
+            """SELECT p.operator, m.hotkey FROM (
+                   SELECT DISTINCT ON (operator) l.arguments->>'operator' AS operator, l.event_name
+                   FROM contract_logs l JOIN contract_transactions t USING (chain_id, tx_hash)
+                   WHERE l.chain_id=$1 AND l.contract_address=$2
+                     AND l.event_name IN ('Staked', 'Exited', 'TaoRedeemed')
+                   ORDER BY operator, t.block_number DESC, t.tx_index DESC, l.log_index DESC
+               ) p LEFT JOIN miner_addresses m ON m.chain_id=$1 AND m.evm_address=p.operator
+               WHERE p.event_name='Staked'""", self.chain_id, self.manager,
+        )
+
+    async def refresh(self, connection, eth, block, block_time) -> None:
+        calls = Calls()
+        pool_calls = {}
+        for address in self.pools:
+            pool_calls[address] = calls.group(address, POOL_FIELDS)
+            pool_calls[address]["balance"] = calls.add(
+                BALANCE, "getFreeBalance(bytes32)(uint256)", native_account(address), optional=True)
+        prices = calls.group(ALPHA, PRICE_FIELDS, self.netuid, optional=True)
+
+        manager = operators = None
+        operator_calls = []
+        if self.manager:
+            manager = calls.group(self.manager, MANAGER_FIELDS)
+            custody = calls.add(self.manager, "balance()(uint256)", optional=True)
+            roles = [calls.add(self.manager, "getRoleMembers(bytes32)(address[])", role)
+                     for role in (ADMIN_ROLE, FREEZER_ROLE)]
+            operators = await self.operators(connection)
+            for row in operators:
+                position = calls.group(self.manager, OPERATOR_FIELDS, row["operator"])
+                # A failed quote must count as no capacity.
+                position["alpha"] = calls.add(self.manager, "alpha(address)(uint256)", row["operator"], optional=True)
+                position["capacity"] = calls.add(
+                    self.manager, "capacity(address)(uint256)", row["operator"], optional=True)
+                if row["hotkey"]:
+                    position["neuron"] = calls.add(
+                        NEURON, "getUid(uint16,bytes32)(bool,uint16)", self.netuid, hotkey_public_key(row["hotkey"]))
+                operator_calls.append((row["operator"], position))
+
+        metagraph_at = await connection.fetchval(
+            "SELECT block_number FROM chain_state WHERE chain_id=$1 AND name='metagraph'", self.chain_id)
+        read_metagraph = metagraph_at is None or block - metagraph_at >= self.metagraph_blocks
+        if read_metagraph:
+            uid_count = calls.add(METAGRAPH, "getUidCount(uint16)(uint16)", self.netuid)
+
+        result = await calls.send(self.request, eth, block)
+
+        def take(group):
+            return {name: result[key] for name, key in group.items()}
+
+        states = {"pools": {}, "subnet": amounts({"netuid": self.netuid, **take(prices)})}
+        for address, group in pool_calls.items():
+            row = take(group)
+            balance = row.pop("balance")
+            row["last_root"] = "0x" + row["last_root"].hex()
+            row["balance_wei"] = None if balance is None else balance * 10**9
+            states["pools"][address] = amounts(row)
+
+        positions = []
+        if self.manager:
+            states["manager"] = self.manager_state(take(manager), result[custody], *(result[r] for r in roles))
+            for address, group in operator_calls:
+                row = take(group)
+                registered, uid = row.get("neuron") or (False, None)
+                positions.append((
+                    self.chain_id, address, block, row["shares"], row["alpha"] or 0, row["capacity"] or 0,
+                    row["unlock_at"], hex32(row["evidence"]), row["frozen_at"], uid if registered else None,
+                ))
+            self.check_positions(int(states["manager"]["total_shares"]), positions)
+        if read_metagraph:
+            states["metagraph"] = await self.metagraph(eth, block, result[uid_count])
+
+        async with connection.transaction():
+            await connection.executemany(
+                """INSERT INTO chain_state (chain_id, name, block_number, block_time, data) VALUES ($1,$2,$3,$4,$5)
+                   ON CONFLICT (chain_id, name) DO UPDATE SET block_number=EXCLUDED.block_number,
+                       block_time=EXCLUDED.block_time, data=EXCLUDED.data""",
+                [(self.chain_id, name, block, block_time, json.dumps(data)) for name, data in states.items()],
+            )
+            await connection.execute("DELETE FROM operator_state WHERE chain_id=$1", self.chain_id)
+            await connection.copy_records_to_table("operator_state", records=positions)
+
+    def manager_state(self, row, custody, admins, freezers):
+        held, expected = custody or 0, row["recorded_custody_rao"]
+        fee, fee_at = row["pending_fee"]
+        delay, delay_at = row["pending_exit_delay"]
+        delegate, delegate_at = row["pending_delegate"]
+        row.update(
+            address=self.manager, delegate=ss58(row["delegate"]), admins=list(admins), freezers=list(freezers),
+            custody_rao=custody,
+            # Same rule as the contract, including its tolerance of 2 rao.
+            custody_lost=row["total_shares"] != 0 and (held == 0 or held + 2 < expected),
+            pending_fee={"fee_bps": fee, "execute_after": fee_at,
+                         "expires_at": fee_at + row["execution_window"]} if fee_at else None,
+            pending_exit_delay={"delay": delay, "effective_at": delay_at} if delay_at else None,
+            pending_delegate={"delegate": ss58(delegate), "execute_after": delegate_at,
+                              "expires_at": delegate_at + row["execution_window"]} if delegate_at else None,
+        )
+        return amounts(row)
+
+    def check_positions(self, total, positions):
+        known = sum(row[3] for row in positions)
+        if known != total and (known, total) != self.warned:
+            logger.error("Indexed operators hold %s of %s shares. Stake events are missing from this index", known, total)
+        self.warned = known, total
+
+    async def metagraph(self, eth, block, count):
+        calls = Calls()
+        limits = calls.group(SUBNET, SUBNET_FIELDS, self.netuid, optional=True)
+        groups = [calls.group(METAGRAPH, NEURON_FIELDS, self.netuid, uid) for uid in range(count)]
+        result = await calls.send(self.request, eth, block)
+        neurons = []
+        for uid, group in enumerate(groups):
+            row = {name: result[key] for name, key in group.items()}
+            row.update(uid=uid, hotkey=ss58(row["hotkey"]), coldkey=ss58(row["coldkey"]))
+            neurons.append(amounts(row))
+        return {"hyperparameters": {name: result[key] for name, key in limits.items()}, "neurons": neurons}

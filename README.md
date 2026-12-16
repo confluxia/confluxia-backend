@@ -6,13 +6,37 @@ FastAPI serves the API from PostgreSQL using `asyncpg`. An independent asynchron
 
 Run `docker compose up -d --build` from the workspace root. The root Compose file runs PostgreSQL, Subtensor, the API, indexer and nginx. The nginx image includes the compiled frontend. Open [the frontend](http://localhost/) or [API documentation](http://localhost/api/docs). Prefix the API routes below with `/api` when accessing them through nginx.
 
-The API and indexer load the same `backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet and the password file /etc/colfluxia/postgres-password must exist on this host. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
+The API and indexer load the same `backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet_v2 and the password file /etc/colfluxia/postgres-password must exist on this host. CHAIN_ID and NETUID select the chain and the relayer manager's subnet, and CONTRACTS_FILE must list contracts on that chain. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
 
 ## Testnet deployment
 
-Run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures from the sibling contracts repository. The active deployment includes five TAOConfluxia V3 pools, ConfluxiaFeeManager and the shared MiMCSponge and VerifierV2 dependencies. The legacy pools and MinerPool are excluded. Changing the deployment fingerprint requires a fresh index.
+Run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures from the sibling contracts repository (pass `964` for mainnet). The active deployment includes five TAOConfluxia pools, ConfluxiaRelayerManager and the shared MiMCSponge and VerifierV2 dependencies.
+
+A changed contract list needs a new index. Stop the indexer, then run `docker compose run --rm indexer python -m confluxia.indexer --reindex` and start it again. This deletes indexed blocks, transactions, events, volume and stored state for the chain. Linked wallets and relay jobs are kept. Do this soon after deploying: the local node keeps about 256 blocks (50 minutes), and older deposits cannot be indexed afterwards. `history_complete` in `GET /v1/pools` shows whether a pool is missing deposits.
 
 The worker uses the local Bittensor node through `http://nginx/rpc`. Both Ethereum and Substrate RPC methods must be enabled. On an empty database it searches for the earliest locally retained block at or after deployment and follows the Ethereum finalized tag. CONFIRMATIONS adds an optional delay after finality. Earlier pruned history is absent from totals. Keep the worker running. If an outage exceeds node retention, restore the missing history from an archive or start a fresh index. The worker will not silently skip a gap.
+
+## Contract and subnet state
+
+When the indexer reaches the chain tip it reads the pools, relayer manager, staked operators and subnet prices at that finalized block, in one batched request per block, and stores them. The metagraph and subnet hyperparameters refresh every METAGRAPH_BLOCKS blocks. The API answers from PostgreSQL, so its traffic does not reach the node. The one exception is `POST /v1/relay/proof`, which simulates the withdrawal to check its proof.
+
+Each response gives the `block_number` and `block_time` it describes. Relay endpoints return 503 if that state is over 120 seconds old. Operators are found through Staked events. An operator whose capacity cannot be read counts as having none.
+
+| Method and path | Access | Response |
+| --- | --- | --- |
+| `GET /v1/status` | Public | Chain, netuid, indexed range, whether the index is synced, and contract addresses |
+| `GET /v1/pools` | Public | Denomination, balance, deposits, withdrawals, unspent notes and latest Merkle root of each pool |
+| `GET /v1/pools/{address}/deposits` | Public | Ordered commitments for rebuilding the Merkle tree |
+| `POST /v1/pools/{address}/spent` | Public | Whether up to 100 `nullifier_hashes` are spent |
+| `GET /v1/manager` | Public | Fee, treasury, accrued fees, pending changes, exit delay, role members and custody |
+| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, unlock time and freeze status per operator |
+| `GET /v1/subnet` | Public | Alpha prices, weight-setting hyperparameters and neurons by UID |
+| `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
+| `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
+| `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings and recent jobs |
+| `POST /v1/relay/weights` | Validator hotkey signature (`validator_weights`) | Finalized relay fees of each miner over 24 hours, with its UID |
+
+Fields ending in `_wei`, `_rao` and `_shares` are decimal strings. Public responses never link a hotkey to an operator address.
 
 ## Activity feed
 
@@ -43,7 +67,7 @@ The worker stores direct mined transactions, including reverted calls, and logs 
 
 Each successful deposit and withdrawal contributes its pool's gross denomination once. Totals include both legs. Deposits are attributed to the transaction sender, and withdrawals to the event's recipient. That attribution applies to indexed activity from before and after the address was attached. Amounts are decimal strings in EVM wei, with `10^18` wei per TAO.
 
-A miner's weight is their attached wallets' 24-hour volume divided by the 24-hour volume of all attached wallets. Miners with no activity receive zero weight. The validator response includes the hotkeys and dimensionless decimal weight strings. Validator eligibility is managed through `VALIDATOR_HOTKEYS`.
+A miner's weight is their attached wallets' 24-hour volume divided by the 24-hour volume of all attached wallets. Miners with no activity receive zero weight. The validator response includes the hotkeys and dimensionless decimal weight strings. Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PERMIT_ACCESS=true` to also accept any hotkey with a validator permit on NETUID.
 
 Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
 

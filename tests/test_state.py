@@ -1,0 +1,226 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+import asyncpg
+from eth_abi import encode
+from eth_utils import keccak
+from fastapi.testclient import TestClient
+from test_backend import Signer
+
+from confluxia import state
+from confluxia.api import create_app
+from confluxia.config import IndexerSettings, Settings, hotkey_public_key, load_contracts
+from confluxia.db import initialize_schema
+from confluxia.indexer import Indexer
+
+URL = os.getenv("TEST_DATABASE_URL")
+CHAIN, NETUID = 945, 727
+MANAGER, POOL, ADMIN = "0x" + "01" * 20, "0x" + "02" * 20, "0x" + "0a" * 20
+GONE, HASH = "0x" + "0b" * 20, "0x" + "cd" * 32
+
+
+class Node:
+    """Answers batched eth_calls by selector. A missing answer is a revert."""
+
+    def __init__(self, answers):
+        self.requests = 0
+        self.answers = {}
+        for signature, value in answers.items():
+            end = signature.index(")") + 1
+            self.answers[keccak(text=signature[:end])[:4].hex()] = signature[end + 1:-1].split(","), value
+        self.w3 = SimpleNamespace(provider=SimpleNamespace(make_batch_request=self.batch))
+
+    async def batch(self, items):
+        self.requests += 1
+        return [self.answer(call["data"][2:], block) for _, (call, block) in items]
+
+    def answer(self, data, block):
+        types, value = self.answers.get(data[:8], (None, None))
+        if callable(value):
+            value = value(data[8:])
+        if value is None:
+            return {"error": {"code": -32603, "message": "revert"}}
+        return {"result": "0x" + encode(types, value if isinstance(value, tuple) else (value,)).hex()}
+
+
+@unittest.skipUnless(URL, "Set TEST_DATABASE_URL to run against PostgreSQL")
+class StateTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = await asyncpg.connect(URL)
+        self.addAsyncCleanup(self.db.close)
+        self.schema = "test_" + uuid4().hex
+        await self.db.execute(f"CREATE SCHEMA {self.schema}")
+        self.addAsyncCleanup(self.db.execute, f"DROP SCHEMA {self.schema} CASCADE")
+        await self.db.execute(f"SET search_path={self.schema}")
+        await initialize_schema(self.db)
+        self.url = URL + ("&" if "?" in URL else "?") + "search_path=" + self.schema
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = Path(folder.name) / "contracts.json"
+        self.file.write_text(json.dumps([
+            dict(address=MANAGER, start_block=1, relayer_manager=True, name="ConfluxiaRelayerManager"),
+            dict(address=POOL, start_block=1, trading_pool=True, name="TAOConfluxia_1"),
+        ]))
+        self.miner, self.validator = Signer(), Signer()
+        self.operator = self.miner.wallet.address.lower()
+        await self.db.execute("INSERT INTO indexed_chains VALUES ($1, 'old')", CHAIN)
+        self.logs = 0
+        for block in (1, 2):
+            await self.db.execute("INSERT INTO indexed_blocks VALUES ($1, $2, $3, now())", CHAIN, block, bytes([block]) * 32)
+        await self.log(1, MANAGER, "Staked", operator=self.operator, alpha="100", units="1000")
+        await self.log(1, MANAGER, "Staked", operator=GONE, alpha="5", units="50")
+        await self.log(2, MANAGER, "Exited", operator=GONE, alpha="5")
+        await self.log(1, POOL, "Deposit", commitment=HASH, leafIndex="0", timestamp="1")
+        await self.log(1, POOL, "Deposit", commitment="0x" + "ce" * 32, leafIndex="1", timestamp="1")
+        await self.log(2, POOL, "Withdrawal", to=ADMIN, nullifierHash=HASH, relayer=ADMIN, fee="0")
+        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, self.operator, self.miner.hotkey)
+        hotkeys = [hotkey_public_key(s.hotkey) for s in (self.miner, self.validator)]
+        self.answers = {
+            "NETUID()(uint16)": NETUID, "delegate()(bytes32)": hotkeys[1], "withdrawalFeeBps()(uint16)": 5,
+            "MAX_WITHDRAWAL_FEE_BPS()(uint16)": 10, "WITHDRAWAL_FEE_DELAY()(uint64)": 86400,
+            "EXECUTION_WINDOW()(uint64)": 604800, "MAX_FREEZE()(uint64)": 2592000, "settlementUnit()(uint256)": 10**9,
+            "feeTreasury()(address)": ADMIN, "accruedProtocolFees()(uint256)": 10**20, "surplusTao()(uint256)": 0,
+            "totalShares()(uint256)": 1000, "recordedCustody()(uint256)": 100, "exitDelay()(uint64)": 604800,
+            "pendingWithdrawalFeeUpdate()(uint16,uint64)": (7, 5000), "pendingExitDelay()(uint64,uint64)": (0, 0),
+            "pendingDelegateUpdate()(bytes32,uint64)": (bytes(32), 0), "balance()(uint256)": 100,
+            "getRoleMembers(bytes32)(address[])": lambda data: ([] if int(data, 16) else [ADMIN],),
+            "shares(address)(uint256)": 1000, "unlockAt(address)(uint256)": 0, "frozen(address)(bytes32)": bytes(32),
+            "frozenAt(address)(uint256)": 0, "alpha(address)(uint256)": 100, "capacity(address)(uint256)": 10**19,
+            "getUid(uint16,bytes32)(bool,uint16)": (True, 0),
+            "feeManager()(address)": MANAGER, "denomination()(uint256)": 10**18, "levels()(uint32)": 20,
+            "nextIndex()(uint32)": 2, "getLastRoot()(bytes32)": b"\x0f" * 32, "ZERO_VALUE()(uint256)": 2**250,
+            "getFreeBalance(bytes32)(uint256)": 10**9, "getAlphaPrice(uint16)(uint256)": 10**15,
+            "getMovingAlphaPrice(uint16)(uint256)": 0, "getTaoInPool(uint16)(uint64)": 1,
+            "getAlphaInPool(uint16)(uint64)": 2, "getAlphaOutPool(uint16)(uint64)": 3,
+            "getUidCount(uint16)(uint16)": 2, "getMinAllowedWeights(uint16)(uint16)": 1,
+            "getHotkey(uint16,uint16)(bytes32)": lambda data: hotkeys[int(data[64:], 16)],
+            "getColdkey(uint16,uint16)(bytes32)": b"\x05" * 32,
+            "getValidatorStatus(uint16,uint16)(bool)": lambda data: int(data[64:], 16) == 1,
+            "getIsActive(uint16,uint16)(bool)": True, "getStake(uint16,uint16)(uint64)": 9,
+            "getEmission(uint16,uint16)(uint64)": 8, "getIncentive(uint16,uint16)(uint16)": 7,
+            "getDividends(uint16,uint16)(uint16)": 6, "getConsensus(uint16,uint16)(uint16)": 5,
+            "getVtrust(uint16,uint16)(uint16)": 4, "getLastUpdate(uint16,uint16)(uint64)": 3,
+        }
+        self.indexer = Indexer(IndexerSettings(
+            _env_file=None, database_url=self.url, rpc_url="http://localhost", contracts_file=self.file, rpc_rate=0))
+
+    async def log(self, block, contract, name, **arguments):
+        self.logs += 1
+        tx_hash = bytes([self.logs]) * 32
+        await self.db.execute(
+            """INSERT INTO contract_transactions (chain_id, tx_hash, block_number, tx_index, sender, selector,
+               value_wei, successful) VALUES ($1, $2, $3, $4, '', '', 1e19, true)""", CHAIN, tx_hash, block, self.logs)
+        await self.db.execute("INSERT INTO contract_logs VALUES ($1, $2, 0, $3, '{}', '', $4, $5)",
+                              CHAIN, tx_hash, contract, name, json.dumps(arguments))
+
+    async def refresh(self, node, block=2):
+        await self.indexer.state.refresh(self.db, node, block, datetime.now(UTC))
+
+    def client(self, **options):
+        return TestClient(create_app(Settings(_env_file=None, database_url=self.url, auth_audience="http://testserver",
+                                              contracts_file=self.file, relay_manager=MANAGER, **options)))
+
+    async def test_api_serves_indexed_state_without_rpc(self):
+        node = Node(self.answers)
+        with self.client() as client:
+            self.assertEqual(client.get("/v1/pools").status_code, 503)
+            self.assertFalse(client.get("/v1/status").json()["synced"])
+        await self.refresh(node)
+        self.assertEqual(node.requests, 2)
+        with patch("confluxia.relay.open_rpc", side_effect=AssertionError("API used the node")), self.client() as client:
+            status = client.get("/v1/status").json()
+            self.assertTrue(status["synced"])
+            self.assertEqual([c["name"] for c in status["contracts"]], ["ConfluxiaRelayerManager", "TAOConfluxia_1"])
+            pool, = client.get("/v1/pools").json()["items"]
+            self.assertEqual((pool["deposits"], pool["withdrawals"], pool["unspent"]), (2, 1, 1))
+            self.assertTrue(pool["history_complete"])
+            self.assertEqual(pool["balance_wei"], str(10**18))
+            spent = client.post(f"/v1/pools/{POOL}/spent", json={"nullifier_hashes": [HASH.upper().replace("X", "x"), "0x" + "00" * 32]})
+            self.assertEqual(spent.json(), {"spent": [True, False]})
+            manager = client.get("/v1/manager").json()
+            self.assertEqual(manager["accrued_fees_wei"], str(10**20))
+            self.assertEqual(manager["pending_fee"], {"fee_bps": 7, "execute_after": 5000, "expires_at": 609800})
+            self.assertEqual((manager["admins"], manager["freezers"]), ([ADMIN], []))
+            self.assertEqual(manager["delegate"], self.validator.hotkey)
+            self.assertFalse(manager["custody_lost"])
+            relayers = client.get("/v1/relayers").json()
+            self.assertEqual([r["operator"] for r in relayers["items"]], [self.operator])
+            # The wallet link is private, and a UID would reveal it.
+            self.assertNotIn(self.miner.hotkey, json.dumps(relayers))
+            self.assertNotIn("uid", relayers["items"][0])
+            self.assertEqual(client.get("/v1/relayers/" + self.operator).json()["capacity_wei"], str(10**19))
+            self.assertEqual(client.get("/v1/relayers/" + GONE).status_code, 404)
+            subnet = client.get("/v1/subnet").json()
+            self.assertEqual([n["hotkey"] for n in subnet["neurons"]], [self.miner.hotkey, self.validator.hotkey])
+            self.assertIsNone(subnet["hyperparameters"]["immunity_period"])
+
+            page = client.get("/v1/events", params={"limit": 4}).json()
+            rest = client.get("/v1/events", params={"cursor": page["next_cursor"]}).json()
+            self.assertEqual((len(page["items"]), len(rest["items"]), rest["next_cursor"]), (4, 2, None))
+            found = client.get("/v1/events", params={"operator": GONE, "contract": MANAGER}).json()["items"]
+            self.assertEqual([e["name"] for e in found], ["Exited", "Staked"])
+            self.assertEqual(client.get("/v1/events?cursor=bad").status_code, 422)
+            tx = found[0]["tx_hash"]
+            self.assertEqual(client.get("/v1/transactions/" + tx).json()["events"][0]["name"], "Exited")
+            self.assertEqual(client.get("/v1/transactions/" + tx).json()["value_wei"], str(10**19))
+            self.assertEqual(client.get("/v1/transactions/" + HASH).status_code, 404)
+
+            proof = self.miner.proof(client, "miner_status")
+            mine = client.post("/v1/miner/status", json=proof).json()
+            self.assertEqual(mine["neuron"]["uid"], 0)
+            self.assertTrue(mine["operators"][0]["registered"])
+            self.assertEqual(mine["operators"][0]["available_wei"], str(10**19))
+            self.assertEqual(client.post("/v1/miner/status", json=proof).status_code, 401)
+            stranger = client.post("/v1/miner/status", json=Signer().proof(client, "miner_status")).json()
+            self.assertEqual((stranger["neuron"], stranger["operators"]), (None, []))
+
+    async def test_failures_do_not_overstate_collateral(self):
+        failing = {k: v for k, v in self.answers.items() if not k.startswith(("capacity", "balance"))}
+        await self.refresh(Node({**failing, "getUid(uint16,bytes32)(bool,uint16)": (False, 0)}))
+        row = await self.db.fetchrow("SELECT * FROM operator_state")
+        self.assertEqual((int(row["capacity_wei"]), row["uid"]), (0, None))
+        manager = json.loads(await self.db.fetchval("SELECT data FROM chain_state WHERE name='manager'"))
+        self.assertTrue(manager["custody_lost"])
+        # A required value that cannot be read leaves the previous state untouched.
+        with self.assertRaises(state.CallFailed):
+            await self.refresh(Node({k: v for k, v in self.answers.items() if not k.startswith("totalShares")}), 3)
+        self.assertEqual(await self.db.fetchval("SELECT max(block_number) FROM chain_state"), 2)
+
+    async def test_metagraph_interval_and_missing_stakes(self):
+        node = Node(self.answers)
+        await self.refresh(node, 2)
+        await self.refresh(node, 3)
+        self.assertEqual(node.requests, 3)
+        await self.refresh(node, 27)
+        self.assertEqual(node.requests, 5)
+        with self.assertLogs("confluxia.state", "ERROR"):
+            await self.refresh(Node({**self.answers, "totalShares()(uint256)": 9999}), 28)
+
+    async def test_validator_permit_access(self):
+        await self.refresh(Node(self.answers))
+        body = {"hotkey": self.validator.hotkey, "purpose": "validator_weights"}
+        with self.client() as client:
+            self.assertEqual(client.post("/v1/auth/challenge", json=body).status_code, 403)
+        with self.client(validator_permit_access=True) as client:
+            self.assertEqual(client.post("/v1/auth/challenge", json=body).status_code, 200)
+            self.assertEqual(client.post("/v1/auth/challenge", json={**body, "hotkey": self.miner.hotkey}).status_code, 403)
+            await self.db.execute("UPDATE chain_state SET block_time = now() - interval '1 hour'")
+            self.assertEqual(client.post("/v1/auth/challenge", json=body).status_code, 403)
+
+    async def test_reindex_keeps_linked_wallets(self):
+        await self.refresh(Node(self.answers))
+        await self.indexer.reindex()
+        for table, count in (("indexed_blocks", 0), ("contract_logs", 0), ("chain_state", 0), ("miner_addresses", 1)):
+            self.assertEqual(await self.db.fetchval(f"SELECT count(*) FROM {table}"), count)
+
+    def test_name_is_not_part_of_the_fingerprint(self):
+        before = load_contracts(self.file)[1]
+        self.file.write_text(self.file.read_text().replace("TAOConfluxia_1", "renamed"))
+        self.assertEqual(load_contracts(self.file)[1], before)

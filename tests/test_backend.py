@@ -155,7 +155,7 @@ class BackendTest(unittest.TestCase):
         self.database_url = urlunsplit(parsed._replace(query=query))
         self.addCleanup(lambda: asyncio.run(self.drop_schema()))
 
-        deployment = Path(__file__).resolve().parents[1] / "deployments" / "testnet.json"
+        deployment = Path(__file__).with_name("deployment.json")
         self.indexer = Indexer(IndexerSettings(
             database_url=self.database_url, rpc_url="http://localhost:8545", contracts_file=deployment,
         ))
@@ -175,6 +175,7 @@ class BackendTest(unittest.TestCase):
 
         config = Settings(
             database_url=self.database_url, auth_audience="http://testserver", validator_hotkeys={validator.hotkey},
+            contracts_file=deployment,
         )
         attachment = "/v1/miner/addresses"
         query_addresses = "/v1/miner/addresses/query"

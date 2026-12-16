@@ -1,4 +1,47 @@
 {
+  "ADMIN_NOTICE()": [
+    "function",
+    []
+  ],
+  "DEFAULT_ADMIN_ROLE()": [
+    "function",
+    []
+  ],
+  "DelegateUpdateCancelled(bytes32)": [
+    "event",
+    [
+      [
+        "delegate",
+        true
+      ]
+    ]
+  ],
+  "DelegateUpdateScheduled(bytes32,uint64)": [
+    "event",
+    [
+      [
+        "delegate",
+        true
+      ],
+      [
+        "executeAfter",
+        false
+      ]
+    ]
+  ],
+  "DelegateUpdated(bytes32,bytes32)": [
+    "event",
+    [
+      [
+        "previousDelegate",
+        true
+      ],
+      [
+        "newDelegate",
+        true
+      ]
+    ]
+  ],
   "Deposit(bytes32,uint32,uint256)": [
     "event",
     [
@@ -16,7 +59,67 @@
       ]
     ]
   ],
+  "EXECUTION_WINDOW()": [
+    "function",
+    []
+  ],
+  "ExitDelayIncreaseScheduled(uint64,uint64)": [
+    "event",
+    [
+      [
+        "newDelay",
+        false
+      ],
+      [
+        "effectiveAt",
+        false
+      ]
+    ]
+  ],
+  "ExitDelayUpdated(uint64,uint64)": [
+    "event",
+    [
+      [
+        "previousDelay",
+        false
+      ],
+      [
+        "newDelay",
+        false
+      ]
+    ]
+  ],
+  "ExitRequested(address,uint256)": [
+    "event",
+    [
+      [
+        "operator",
+        true
+      ],
+      [
+        "when",
+        false
+      ]
+    ]
+  ],
+  "Exited(address,uint256)": [
+    "event",
+    [
+      [
+        "operator",
+        true
+      ],
+      [
+        "alpha",
+        false
+      ]
+    ]
+  ],
   "FIELD_SIZE()": [
+    "function",
+    []
+  ],
+  "FREEZER_ROLE()": [
     "function",
     []
   ],
@@ -32,6 +135,27 @@
         true
       ]
     ]
+  ],
+  "FreezeChanged(address,bytes32,bool)": [
+    "event",
+    [
+      [
+        "operator",
+        true
+      ],
+      [
+        "evidence",
+        true
+      ],
+      [
+        "active",
+        false
+      ]
+    ]
+  ],
+  "MAX_FREEZE()": [
+    "function",
+    []
   ],
   "MAX_WITHDRAWAL_FEE_BPS()": [
     "function",
@@ -50,18 +174,9 @@
       ]
     ]
   ],
-  "OwnershipTransferred(address,address)": [
-    "event",
-    [
-      [
-        "previousOwner",
-        true
-      ],
-      [
-        "newOwner",
-        true
-      ]
-    ]
+  "NETUID()": [
+    "function",
+    []
   ],
   "ProtocolFeeAccrued(address,uint256)": [
     "event",
@@ -92,6 +207,104 @@
   "ROOT_HISTORY_SIZE()": [
     "function",
     []
+  ],
+  "RoleAdminChanged(bytes32,bytes32,bytes32)": [
+    "event",
+    [
+      [
+        "role",
+        true
+      ],
+      [
+        "previousAdminRole",
+        true
+      ],
+      [
+        "newAdminRole",
+        true
+      ]
+    ]
+  ],
+  "RoleGranted(bytes32,address,address)": [
+    "event",
+    [
+      [
+        "role",
+        true
+      ],
+      [
+        "account",
+        true
+      ],
+      [
+        "sender",
+        true
+      ]
+    ]
+  ],
+  "RoleRevoked(bytes32,address,address)": [
+    "event",
+    [
+      [
+        "role",
+        true
+      ],
+      [
+        "account",
+        true
+      ],
+      [
+        "sender",
+        true
+      ]
+    ]
+  ],
+  "STAKE_TOLERANCE()": [
+    "function",
+    []
+  ],
+  "Staked(address,uint256,uint256)": [
+    "event",
+    [
+      [
+        "operator",
+        true
+      ],
+      [
+        "alpha",
+        false
+      ],
+      [
+        "units",
+        false
+      ]
+    ]
+  ],
+  "SurplusSwept(address,uint256)": [
+    "event",
+    [
+      [
+        "treasury",
+        true
+      ],
+      [
+        "amount",
+        false
+      ]
+    ]
+  ],
+  "TaoRedeemed(address,uint256)": [
+    "event",
+    [
+      [
+        "operator",
+        true
+      ],
+      [
+        "amount",
+        false
+      ]
+    ]
   ],
   "WITHDRAWAL_FEE_DELAY()": [
     "function",
@@ -169,9 +382,35 @@
     "function",
     []
   ],
+  "alpha(address)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ]
+    ]
+  ],
+  "balance()": [
+    "function",
+    []
+  ],
+  "cancelDelegateUpdate()": [
+    "function",
+    []
+  ],
   "cancelWithdrawalFeeUpdate()": [
     "function",
     []
+  ],
+  "capacity(address)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ]
+    ]
   ],
   "claimProtocolFees()": [
     "function",
@@ -190,6 +429,10 @@
     "function",
     []
   ],
+  "delegate()": [
+    "function",
+    []
+  ],
   "denomination()": [
     "function",
     []
@@ -203,9 +446,30 @@
       ]
     ]
   ],
+  "executeDelegateUpdate()": [
+    "function",
+    []
+  ],
   "executeWithdrawalFeeUpdate()": [
     "function",
     []
+  ],
+  "exit()": [
+    "function",
+    []
+  ],
+  "exitDelay()": [
+    "function",
+    []
+  ],
+  "exitWithMinimum(uint256)": [
+    "function",
+    [
+      [
+        "minAlpha",
+        false
+      ]
+    ]
   ],
   "feeManager()": [
     "function",
@@ -224,9 +488,115 @@
       ]
     ]
   ],
+  "freeze(address,bytes32)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ],
+      [
+        "evidence",
+        false
+      ]
+    ]
+  ],
+  "freezeBlockedUntil(address)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "frozen(address)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "frozenAt(address)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
   "getLastRoot()": [
     "function",
     []
+  ],
+  "getRoleAdmin(bytes32)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ]
+    ]
+  ],
+  "getRoleMember(bytes32,uint256)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ],
+      [
+        "index",
+        false
+      ]
+    ]
+  ],
+  "getRoleMemberCount(bytes32)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ]
+    ]
+  ],
+  "getRoleMembers(bytes32)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ]
+    ]
+  ],
+  "grantRole(bytes32,address)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ],
+      [
+        "account",
+        false
+      ]
+    ]
+  ],
+  "hasRole(bytes32,address)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ],
+      [
+        "account",
+        false
+      ]
+    ]
   ],
   "hashLeftRight(address,bytes32,bytes32)": [
     "function",
@@ -297,7 +667,11 @@
       ]
     ]
   ],
-  "owner()": [
+  "pendingDelegateUpdate()": [
+    "function",
+    []
+  ],
+  "pendingExitDelay()": [
     "function",
     []
   ],
@@ -314,15 +688,85 @@
       ]
     ]
   ],
-  "renounceOwnership()": [
+  "recordedCustody()": [
     "function",
     []
+  ],
+  "redeemTao(uint256)": [
+    "function",
+    [
+      [
+        "minAmount",
+        false
+      ]
+    ]
+  ],
+  "releaseExpiredFreeze(address)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ]
+    ]
+  ],
+  "renounceRole(bytes32,address)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ],
+      [
+        "callerConfirmation",
+        false
+      ]
+    ]
+  ],
+  "requestExit()": [
+    "function",
+    []
+  ],
+  "resolve(address,bytes32)": [
+    "function",
+    [
+      [
+        "operator",
+        false
+      ],
+      [
+        "evidence",
+        false
+      ]
+    ]
+  ],
+  "revokeRole(bytes32,address)": [
+    "function",
+    [
+      [
+        "role",
+        false
+      ],
+      [
+        "account",
+        false
+      ]
+    ]
   ],
   "roots(uint256)": [
     "function",
     [
       [
         "",
+        false
+      ]
+    ]
+  ],
+  "scheduleDelegateUpdate(bytes32)": [
+    "function",
+    [
+      [
+        "newDelegate",
         false
       ]
     ]
@@ -336,6 +780,15 @@
       ]
     ]
   ],
+  "setExitDelay(uint64)": [
+    "function",
+    [
+      [
+        "newDelay",
+        false
+      ]
+    ]
+  ],
   "setFeeTreasury(address)": [
     "function",
     [
@@ -345,11 +798,67 @@
       ]
     ]
   ],
-  "transferOwnership(address)": [
+  "settlementUnit()": [
+    "function",
+    []
+  ],
+  "shares(address)": [
     "function",
     [
       [
-        "newOwner",
+        "",
+        false
+      ]
+    ]
+  ],
+  "stake(uint64,uint256)": [
+    "function",
+    [
+      [
+        "amount",
+        false
+      ],
+      [
+        "minShares",
+        false
+      ]
+    ]
+  ],
+  "supportsInterface(bytes4)": [
+    "function",
+    [
+      [
+        "interfaceId",
+        false
+      ]
+    ]
+  ],
+  "surplusTao()": [
+    "function",
+    []
+  ],
+  "sweepSurplus()": [
+    "function",
+    []
+  ],
+  "totalShares()": [
+    "function",
+    []
+  ],
+  "unlockAt(address)": [
+    "function",
+    [
+      [
+        "",
+        false
+      ]
+    ]
+  ],
+  "usedEvidence(bytes32)": [
+    "function",
+    [
+      [
+        "",
         false
       ]
     ]

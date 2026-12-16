@@ -177,4 +177,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await validator_weights(connection, await snapshot(connection, config.chain_id))
 
+    from .relay import register
+    register(app, acquire_connection, get_settings)
+    from .views import register as register_views
+    register_views(app, acquire_connection, get_settings)
     return app

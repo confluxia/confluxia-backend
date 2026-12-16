@@ -1,11 +1,14 @@
 import json
 import unittest
+from pathlib import Path
 
 from eth_abi import encode
 from eth_utils import keccak
 
 from confluxia.abi import unpack
 from confluxia.native import native_records
+
+DEPLOYMENT = Path(__file__).with_name("deployment.json")
 
 
 class ActivityTest(unittest.TestCase):
@@ -50,7 +53,8 @@ class LoadTest(unittest.IsolatedAsyncioTestCase):
         from confluxia.indexer import Indexer, IndexerSettings
 
         indexer = Indexer(IndexerSettings(_env_file=None, database_url="unused",
-                                         rpc_url="http://localhost", rpc_concurrency=8))
+                                         rpc_url="http://localhost", rpc_concurrency=8, rpc_rate=0,
+                                         contracts_file=DEPLOYMENT))
 
         class BusyBlock:
             active = peak = 0
@@ -73,7 +77,7 @@ class LoadTest(unittest.IsolatedAsyncioTestCase):
         from confluxia.indexer import Indexer, IndexerSettings
 
         indexer = Indexer(IndexerSettings(_env_file=None, database_url="unused",
-                                         rpc_url="http://localhost"))
+                                         rpc_url="http://localhost", contracts_file=DEPLOYMENT))
         start = 8662818
 
         async def rpc(method, args):

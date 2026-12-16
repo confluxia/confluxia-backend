@@ -24,8 +24,13 @@ class Settings(BaseSettings):
 
     database_url: str
     chain_id: int = Field(default=945, gt=0, lt=2**63)
+    netuid: int = Field(default=727, gt=0, lt=2**16)
+    contracts_file: Path = Path("deployments/testnet.json")
     auth_audience: str = Field(min_length=1, max_length=255, pattern=r"^https?://\S+$")
     validator_hotkeys: frozenset[str] = frozenset()
+    validator_permit_access: bool = False
+    relay_manager: EvmAddress | None = None
+    rpc_url: str = "http://nginx/rpc"
 
     @field_validator("validator_hotkeys")
     @classmethod
@@ -40,18 +45,23 @@ class IndexerSettings(BaseSettings):
 
     database_url: str
     chain_id: int = Field(default=945, gt=0, lt=2**63)
+    netuid: int = Field(default=727, gt=0, lt=2**16)
     rpc_url: str = Field(pattern=r"^(https?|wss?)://\S+$")
     contracts_file: Path = Path("deployments/testnet.json")
     confirmations: int = Field(default=0, ge=0)
     batch_size: int = Field(default=100, ge=1, le=2000)
     rpc_concurrency: int = Field(default=8, ge=1, le=64)
+    rpc_rate: float = Field(default=15, ge=0)
     poll_seconds: float = Field(default=6, gt=0)
+    metagraph_blocks: int = Field(default=25, ge=1)
 
 
 class Contract(BaseModel):
     address: EvmAddress
     start_block: int = Field(ge=0)
     trading_pool: bool = False
+    relayer_manager: bool = False
+    name: str = ""
 
     @field_validator("address")
     @classmethod
@@ -64,6 +74,8 @@ def load_contracts(path: Path) -> tuple[dict[str, Contract], str]:
     contracts = {contract.address: contract for contract in loaded}
     if not any(contract.trading_pool for contract in loaded) or len(contracts) != len(loaded):
         raise ValueError("Configure distinct contract addresses and at least one trading pool")
-    config = [contracts[address].model_dump() for address in sorted(contracts)]
+    if sum(contract.relayer_manager for contract in loaded) > 1:
+        raise ValueError("Configure at most one relayer manager")
+    config = [contracts[address].model_dump(exclude={"name"}) for address in sorted(contracts)]
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     return contracts, fingerprint

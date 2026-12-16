@@ -100,3 +100,72 @@ CREATE INDEX IF NOT EXISTS activity_logs ON contract_logs (chain_id, contract_ad
 CREATE INDEX IF NOT EXISTS pool_deposit_leaf_idx
     ON contract_logs (chain_id, contract_address, ((arguments->>'leafIndex')::integer))
     WHERE event_name = 'Deposit';
+
+CREATE TABLE IF NOT EXISTS relay_operators (
+    manager text NOT NULL,
+    operator text NOT NULL,
+    hotkey text NOT NULL,
+    seen timestamptz NOT NULL DEFAULT now(),
+    paused boolean NOT NULL DEFAULT false,
+    PRIMARY KEY(manager,operator)
+);
+CREATE TABLE IF NOT EXISTS relay_jobs (
+    id uuid PRIMARY KEY,
+    ticket bytea UNIQUE NOT NULL,
+    manager text NOT NULL,
+    operator text NOT NULL,
+    hotkey text NOT NULL,
+    pool text NOT NULL,
+    recipient text NOT NULL,
+    amount numeric(78,0) NOT NULL,
+    fee numeric(78,0) NOT NULL,
+    created timestamptz NOT NULL DEFAULT now(),
+    deadline timestamptz NOT NULL DEFAULT now()+interval '120 seconds',
+    state text NOT NULL DEFAULT 'quoted',
+    nullifier text,
+    calldata bytea,
+    digest bytea,
+    acceptance text,
+    conflict text,
+    conflict_recipient text,
+    tx bytea UNIQUE,
+    protocol_fee numeric(78,0),
+    settled timestamptz,
+    gas_used bigint,
+    FOREIGN KEY(manager,operator) REFERENCES relay_operators
+);
+CREATE UNIQUE INDEX IF NOT EXISTS relay_unique_spend ON relay_jobs(pool,nullifier)
+    WHERE state <> 'expired';
+CREATE INDEX IF NOT EXISTS relay_queue ON relay_jobs(manager,operator,state,deadline);
+CREATE INDEX IF NOT EXISTS relay_rewards ON relay_jobs(manager,settled);
+CREATE INDEX IF NOT EXISTS relay_withdrawals ON contract_logs(chain_id,contract_address,(arguments->>'nullifierHash'))
+    WHERE event_name='Withdrawal';
+ALTER TABLE relay_jobs ADD COLUMN IF NOT EXISTS freeze_tx bytea,
+    ADD COLUMN IF NOT EXISTS freeze_finalized boolean DEFAULT false;
+
+-- Latest contract and subnet state, read by the indexer at a finalized block.
+CREATE TABLE IF NOT EXISTS chain_state (
+    chain_id bigint NOT NULL,
+    name text NOT NULL,
+    block_number bigint NOT NULL,
+    block_time timestamptz NOT NULL,
+    data jsonb NOT NULL,
+    PRIMARY KEY (chain_id, name)
+);
+CREATE TABLE IF NOT EXISTS operator_state (
+    chain_id bigint NOT NULL,
+    operator text NOT NULL,
+    block_number bigint NOT NULL,
+    shares numeric(78,0) NOT NULL,
+    alpha_rao numeric(78,0) NOT NULL,
+    capacity_wei numeric(78,0) NOT NULL,
+    unlock_at bigint NOT NULL,
+    evidence text,
+    frozen_at bigint NOT NULL,
+    -- UID of the privately linked hotkey. Never include it in public responses.
+    uid integer,
+    PRIMARY KEY (chain_id, operator)
+);
+CREATE INDEX IF NOT EXISTS contract_logs_event ON contract_logs (chain_id, contract_address, event_name);
+CREATE INDEX IF NOT EXISTS contract_logs_operator ON contract_logs (chain_id, (arguments->>'operator'))
+    WHERE arguments ? 'operator';

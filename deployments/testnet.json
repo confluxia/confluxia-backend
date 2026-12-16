@@ -1,42 +1,58 @@
 [
   {
-    "address": "0xFa8AA2eE3c5B8Ff7bc8f7AD2aB09BB1A3508e048",
-    "start_block": 8646601,
-    "trading_pool": false
+    "address": "0xbD723D7CFa606375819723d8F74DA359B0d58Abf",
+    "start_block": 8670681,
+    "name": "ConfluxiaRelayerManager",
+    "trading_pool": false,
+    "relayer_manager": true
   },
   {
-    "address": "0x2d82106456049E8Bb3798E44547C423304998d00",
-    "start_block": 8646602,
-    "trading_pool": false
+    "address": "0x9c2ca093418073D85ef130f27A46179Bc84C9294",
+    "start_block": 8670682,
+    "name": "MiMCSponge",
+    "trading_pool": false,
+    "relayer_manager": false
   },
   {
-    "address": "0x8AD8A2F007c9b32bF02B89bBeeEd6D08a9D0D15E",
-    "start_block": 8658960,
-    "trading_pool": false
+    "address": "0x9914C2a2f9d4Bd9849EEA43E0988f489b90dC8F2",
+    "start_block": 8670683,
+    "name": "VerifierV2",
+    "trading_pool": false,
+    "relayer_manager": false
   },
   {
-    "address": "0xd65CF68D25d5885c74a016AB12EB3c1956437D7D",
-    "start_block": 8658966,
-    "trading_pool": true
+    "address": "0x9501baBF24d4c0e19DFCE99ebA08E97849801cd1",
+    "start_block": 8670689,
+    "name": "TAOConfluxia_0_1",
+    "trading_pool": true,
+    "relayer_manager": false
   },
   {
-    "address": "0xA71E2F77e5Cd3229ed07F35e518De93D1Cd81A3f",
-    "start_block": 8658967,
-    "trading_pool": true
+    "address": "0x9Be14778CCe7F8724F00e4614e8E9bc40c2dDB77",
+    "start_block": 8670690,
+    "name": "TAOConfluxia_1",
+    "trading_pool": true,
+    "relayer_manager": false
   },
   {
-    "address": "0x5E7cbEd4A0e2f7Da079ae0212B934bfBa803E24D",
-    "start_block": 8658968,
-    "trading_pool": true
+    "address": "0x5A6Ef258eC538E034884E8C958A276505d3d87B9",
+    "start_block": 8670691,
+    "name": "TAOConfluxia_10",
+    "trading_pool": true,
+    "relayer_manager": false
   },
   {
-    "address": "0x50933430A73DbEE7E0614f06E0B634ad43a18347",
-    "start_block": 8658969,
-    "trading_pool": true
+    "address": "0x63F197E70d9DEa6ddfDfbd005474E0be66E5C9Be",
+    "start_block": 8670692,
+    "name": "TAOConfluxia_100",
+    "trading_pool": true,
+    "relayer_manager": false
   },
   {
-    "address": "0x34f6cf7390e4220f7C47D344bcd9E1351f92902A",
-    "start_block": 8658969,
-    "trading_pool": true
+    "address": "0xCEFA3F5273F40ce58DF8ED5c7250eCe5EBe2f434",
+    "start_block": 8670693,
+    "name": "TAOConfluxia_1000",
+    "trading_pool": true,
+    "relayer_manager": false
   }
 ]

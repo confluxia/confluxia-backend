@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from eth_abi import decode
+from eth_abi import decode, encode
 from eth_abi.exceptions import DecodingError
 from eth_utils import keccak
 
@@ -10,6 +10,11 @@ for signature, (kind, fields) in json.loads(Path(__file__).with_name("signatures
     name, args = signature[:-1].split("(")
     key = keccak(text=signature)[:4 if kind == "function" else 32]
     SIGNATURES[key] = name, list(zip(args.split(",") if args else [], fields, strict=True))
+
+
+def calldata(signature, *args):
+    types = signature.split("(")[1][:-1]
+    return keccak(text=signature)[:4] + encode(types.split(",") if types else [], args)
 
 
 def as_json(value):

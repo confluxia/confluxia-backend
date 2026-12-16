@@ -7,7 +7,7 @@ def hex_string(value):
     return None if value is None else "0x" + value.hex()
 
 
-async def activity_page(connection, chain_id, limit, cursor, contract, sender):
+async def activity_page(connection, chain_id, limit, cursor, contract, sender, tx_hash=None):
     params = [chain_id, limit + 1]
     filters = ["t.chain_id = $1"]
     if cursor:
@@ -20,6 +20,9 @@ async def activity_page(connection, chain_id, limit, cursor, contract, sender):
             raise HTTPException(422, "Invalid activity cursor") from None
         params.extend([height, position, digest])
         filters.append("(t.block_number, t.tx_index, t.tx_hash) < ($3, $4, $5)")
+    if tx_hash:
+        params.append(tx_hash)
+        filters.append(f"t.tx_hash = ${len(params)}")
     if sender:
         params.append(sender.lower())
         filters.append(f"t.sender = ${len(params)}")
@@ -52,7 +55,7 @@ async def activity_page(connection, chain_id, limit, cursor, contract, sender):
         item["source"] = "native" if row["native_block_hash"] else "ethereum"
         for key in ("tx_hash", "evm_block_hash", "native_block_hash", "selector", "calldata"):
             item[key] = hex_string(row[key])
-        item["value_wei"] = str(row["value_wei"])
+        item["value_wei"] = str(int(row["value_wei"]))
         item["arguments"] = json.loads(row["arguments"] or "null")
         item["events"] = json.loads(row["events"] or "[]")
         items.append(item)
