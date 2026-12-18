@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import asyncpg
+from eth_account.messages import encode_defunct
 from eth_abi import encode
 from eth_utils import keccak
 from fastapi.testclient import TestClient
@@ -31,9 +32,10 @@ GONE, HASH = "0x" + "0b" * 20, "0x" + "cd" * 32
 class Node:
     """Answers batched eth_calls by selector. A missing answer is a revert."""
 
-    def __init__(self, answers, epoch=20, owner=b"\x05" * 32):
+    def __init__(self, answers, epoch=20, owner=b"\x05" * 32, tempo=15):
         self.requests = 0
         self.epoch, self.owner = epoch.to_bytes(8, "little"), owner
+        self.tempo = tempo.to_bytes(2, "little")
         self.answers = {}
         for signature, value in answers.items():
             end = signature.index(")") + 1
@@ -43,7 +45,8 @@ class Node:
     async def storage(self, method, params):
         if method == "chain_getBlockHash":
             return {"result": HASH}
-        value = self.epoch if params[0].startswith(state.LAST_EPOCH_BLOCK) else self.owner
+        value = (self.epoch if params[0].startswith(state.LAST_EPOCH_BLOCK)
+                 else self.tempo if params[0].startswith(state.TEMPO) else self.owner)
         assert params[0].endswith("d702") and params[1] == HASH
         return {"result": value and "0x" + value.hex()}
 
@@ -204,6 +207,39 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             stranger = client.post("/v1/miner/status", json=Signer().proof(client, "miner_status")).json()
             self.assertEqual((stranger["neuron"], stranger["operators"]), (None, []))
 
+            # The web app signs with a linked EVM wallet instead. Unlinked wallets and deregistered hotkeys are told apart.
+            def evm_report(who):
+                challenge = client.post("/v1/miner/evm/challenge", json={"evm_address": who.wallet.address}).json()
+                signed = who.wallet.sign_message(encode_defunct(text=challenge["message"]))
+                return client.post("/v1/miner/evm/status", json={
+                    "challenge_id": challenge["challenge_id"], "evm_signature": "0x" + bytes(signed.signature).hex()})
+            def without_session(data):
+                return {k: v for k, v in data.items() if not k.startswith("session")}
+            report = evm_report(self.miner)
+            self.assertEqual(report.status_code, 200)
+            self.assertEqual((report.json()["linked"], report.json()["registered"], report.json()["hotkey"]),
+                             (True, True, self.miner.hotkey))
+            self.assertEqual(report.json()["neuron"]["uid"], 0)
+            # The signature opens a session, so a refresh does not ask for another one.
+            token = report.json()["session"]
+            again = client.post("/v1/miner/evm/report", headers={"Authorization": "Bearer " + token})
+            self.assertEqual((again.status_code, again.json()["hotkey"]), (200, self.miner.hotkey))
+            for headers in ({}, {"Authorization": "Bearer nope"}, {"Authorization": token}):
+                self.assertEqual(client.post("/v1/miner/evm/report", headers=headers).status_code, 401)
+            await self.db.execute("UPDATE evm_sessions SET expires_at = now() - interval '1 second'")
+            self.assertEqual(client.post("/v1/miner/evm/report", headers={"Authorization": "Bearer " + token}).status_code, 401)
+            fresh = evm_report(self.miner).json()["session"]
+            self.assertEqual(client.post("/v1/miner/evm/logout", headers={"Authorization": "Bearer " + fresh}).status_code, 200)
+            self.assertEqual(client.post("/v1/miner/evm/report", headers={"Authorization": "Bearer " + fresh}).status_code, 401)
+            self.assertEqual(without_session(evm_report(Signer()).json()), {"linked": False, "registered": False})
+            bad = Signer()
+            await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, bad.wallet.address.lower(), bad.hotkey)
+            self.assertEqual(without_session(evm_report(bad).json()), {"linked": True, "registered": False, "hotkey": bad.hotkey})
+            forged = client.post("/v1/miner/evm/challenge", json={"evm_address": self.miner.wallet.address}).json()
+            wrong = bad.wallet.sign_message(encode_defunct(text=forged["message"]))
+            self.assertEqual(client.post("/v1/miner/evm/status", json={
+                "challenge_id": forged["challenge_id"], "evm_signature": "0x" + bytes(wrong.signature).hex()}).status_code, 401)
+
     async def test_failures_do_not_overstate_collateral(self):
         failing = {k: v for k, v in self.answers.items() if not k.startswith(("capacity", "balance", "surplusTao"))}
         await self.refresh(Node({**failing, "getUid(uint16,bytes32)(bool,uint16)": (False, 0)}))
@@ -260,13 +296,10 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             return {"to": recipient, "nullifierHash": HASH, "relayer": self.operator, "fee": "777"}
 
         fee = {"source": POOL, "amount": "500"}
-        deposit = await self.pay(10, wallet, 1000, Deposit={"leafIndex": "7"})
-        await self.db.execute(
-            """INSERT INTO volume_events SELECT $1, $2, 0, block_time, $3, true, $4 FROM indexed_blocks
-               WHERE chain_id=$1 AND number=10""", CHAIN, deposit, wallet, 10**18)
+        await self.pay(10, wallet, 1000, Deposit={"leafIndex": "7"})
         await self.pay(11, wallet, 2000, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(wallet))
-        # None of these earn anything: too old, no pool event, or an unlinked sender and recipient.
-        await self.pay(12, wallet, 9999, age="25 hours", Deposit={"leafIndex": "8"})
+        # None of these earn anything: before the epoch (it has 15 blocks), no pool event, or an unlinked sender and recipient.
+        await self.pay(3, wallet, 9999, Deposit={"leafIndex": "8"})
         await self.pay(13, wallet, 9999)
         await self.pay(14, ADMIN, 9999, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(ADMIN))
         # One relay for another miner's wallet, and one for the relayer's own wallet.
@@ -288,27 +321,30 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             with self.client(validator_hotkeys={self.validator.hotkey}, **options) as client:
                 response = client.post("/v1/validators/weights", json=self.validator.proof(client, "validator_weights"))
                 mine = client.post("/v1/miner/status", json=self.miner.proof(client, "miner_status")).json()
+                theirs = client.post("/v1/miner/status", json=other.proof(client, "miner_status")).json()
             self.assertEqual(response.json()["epoch_block"], 20)
             rows = {row["hotkey"]: row for row in response.json()["scores"]}
-            self.assertEqual(mine["reward_24h"], {k: v for k, v in rows[self.miner.hotkey].items() if k != "hotkey"})
+            # A miner's own report is the epoch in progress: what comes after the last epoch's block.
+            # Only the other miner's wallet paid gas after block 20.
+            self.assertEqual((mine["epoch_since_block"], mine["reward_epoch"]), (20, None))
+            self.assertEqual((mine["epoch_number"], mine["last_epoch_number"]), (2, 1))
+            # The epoch before it is in the report too: blocks 6 to 20 with 15-block epochs.
+            self.assertEqual(mine["reward_last_epoch"]["traffic_gas_wei"], "0") if mine["reward_last_epoch"] else None
+            self.assertEqual(theirs["reward_last_epoch"]["traffic_gas_wei"], "3000")
+            self.assertEqual((theirs["reward_epoch"]["traffic_gas_wei"], theirs["reward_epoch"]["gas_reward_wei"]),
+                             ("5000", str(50 * theirs["traffic_reward_percent"])))
+            self.assertIn(theirs["traffic_reward_percent"], (150, 200))
             return rows
 
         # At 0.001 TAO per alpha, 50,000 alpha is worth 50 TAO: half of the full stake.
         rows = await scores(50_000 * 10**9)
         self.assertEqual({k: int(v) for k, v in rows[other.hotkey].items() if k != "hotkey"}, {
-            "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "traffic_reward_wei": 4800,
-            "supply_volume_wei": 10**18, "supply_reward_wei": 10**15,
-            "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4800 + 10**15})
-        # Every linked address counts toward the hotkey's supply.
-        second = "0x" + "77" * 20
-        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, second, other.hotkey)
-        extra = await self.pay(18, second, 0, age="2 hours", Deposit={"leafIndex": "10"})
-        await self.db.execute(
-            """INSERT INTO volume_events SELECT $1, $2, 0, block_time, $3, true, $4 FROM indexed_blocks
-               WHERE chain_id=$1 AND number=18""", CHAIN, extra, second, 10**18)
-        rows = await scores(50_000 * 10**9, supply_reward_bps=20)
-        self.assertEqual((rows[other.hotkey]["supply_volume_wei"], rows[other.hotkey]["supply_reward_wei"]),
-                         (str(2 * 10**18), str(4 * 10**15)))
+            "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "gas_reward_wei": 4500,
+            "traffic_reward_wei": 4500, "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4500})
+        # Fees earn nothing. The owner's percentage, from 100 to 200, scales the gas reward.
+        await self.db.execute("INSERT INTO reward_settings(chain_id, traffic_percent) VALUES ($1, 200)", CHAIN)
+        self.assertEqual((await scores(50_000 * 10**9))[other.hotkey]["gas_reward_wei"], "6000")
+        await self.db.execute("DELETE FROM reward_settings")
         mine = rows[self.miner.hotkey]
         self.assertEqual((mine["relay_gas_wei"], mine["relay_reward_wei"]), ("10000", "6000"))
         self.assertEqual((mine["traffic_fees_wei"], mine["traffic_gas_wei"]), ("500", "0"))
@@ -320,7 +356,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await scores(10**18))[self.miner.hotkey]["relay_reward_wei"], "0")
 
     async def test_epoch_weights(self):
-        await self.pay(10, self.operator, 9 * 10**17, Deposit={"leafIndex": "7"})
+        await self.pay(10, self.operator, 15 * 10**14, Deposit={"leafIndex": "7"})
         owner = hotkey_public_key(self.validator.hotkey)
 
         async def weights(node, block=30):
@@ -334,8 +370,11 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await weights(Node(self.answers, owner=owner))).status_code, 503)
         await self.pay(20, ADMIN, 0)
         first = (await weights(Node(self.answers, owner=owner))).json()
-        # One alpha per block at 0.001 TAO is 7.2 TAO a day. Miners get half, and this one is owed 1.08 TAO.
-        self.assertAlmostEqual(int(first["miner_emission_24h_wei"]) / 10**18, 3.6)
+        # One alpha per block at 0.001 TAO, over the epoch's 15 blocks. Miners get half, which is 0.0075 TAO,
+        # and this one is owed its gas of 0.0015 TAO at 150%.
+        self.assertEqual((first["epoch_blocks"], first["window"]), (15, "epoch"))
+        self.assertEqual(first["epoch_number"], 1)
+        self.assertAlmostEqual(int(first["miner_emission_epoch_wei"]) / 10**18, 0.0075)
         found = {row["hotkey"]: row["weight"] for row in first["weights"]}
         self.assertEqual(found.keys(), {self.miner.hotkey, self.validator.hotkey})
         self.assertAlmostEqual(found[self.miner.hotkey], 0.3)
@@ -343,6 +382,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         # A finished epoch never changes, even if prices do. The next one is calculated again.
         cheap = {**self.answers, "getAlphaPrice(uint16)(uint256)": 10**14}
         self.assertEqual((await weights(Node(cheap, owner=owner), 31)).json(), first)
+        await self.pay(35, self.operator, 15 * 10**14, Deposit={"leafIndex": "8"})
         await self.pay(40, ADMIN, 0)
         later = (await weights(Node(cheap, epoch=40, owner=owner), 41)).json()
         self.assertEqual([(r["hotkey"], r["weight"]) for r in later["weights"]], [(self.miner.hotkey, 1)])

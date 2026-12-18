@@ -155,6 +155,45 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get('/v1/relay').json()['open'], False)
             self.assertFalse(client.get('/v1/relay').json()['enabled'])
             self.assertEqual(admin('enable', owner).json(), dict(relaying_enabled=True))
+            # The owner sets the gas reward multiplier from 100 to 200 percent, by signing a message that names it.
+            def percent(who, value, signed=None):
+                challenge = client.post('/v1/admin/rewards/challenge', json=dict(evm_address=who.wallet.address, percent=value))
+                if challenge.status_code != 200:
+                    return challenge
+                sig = who.wallet.sign_message(encode_defunct(text=challenge.json()['message']))
+                return client.post('/v1/admin/rewards/percent', json=dict(
+                    challenge_id=challenge.json()['challenge_id'], percent=signed or value,
+                    evm_signature='0x'+bytes(sig.signature).hex()))
+            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 150)
+            self.assertEqual(percent(owner, 99).status_code, 422)
+            self.assertEqual(percent(owner, 201).status_code, 422)
+            self.assertEqual(percent(miner, 120).status_code, 403)
+            self.assertEqual(percent(owner, 120, signed=190).status_code, 401)
+            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 150)
+            self.assertEqual(percent(owner, 175).json(), dict(traffic_reward_percent=175))
+            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 175)
+            self.assertEqual(percent(owner, 150).json(), dict(traffic_reward_percent=150))
+            # Admins add and remove validator hotkeys without a restart.
+            late = Signer()
+            def late_may_fetch():
+                return client.post('/v1/auth/challenge', json=dict(hotkey=late.hotkey, purpose='validator_weights')).status_code == 200
+            def change(who, add, hotkey=None):
+                body = dict(hotkey=hotkey or late.hotkey, add=add)
+                challenge = client.post('/v1/admin/validators/challenge', json=dict(body, evm_address=who.wallet.address))
+                if challenge.status_code != 200:
+                    return challenge
+                sig = who.wallet.sign_message(encode_defunct(text=challenge.json()['message']))
+                return client.post('/v1/admin/validators/change', json=dict(
+                    body, challenge_id=challenge.json()['challenge_id'], evm_signature='0x'+bytes(sig.signature).hex()))
+            self.assertFalse(late_may_fetch())
+            self.assertEqual(change(miner, True).status_code, 403)
+            self.assertEqual(change(owner, True, hotkey='not-a-hotkey').status_code, 422)
+            added = change(owner, True).json()
+            self.assertEqual([row['hotkey'] for row in added['added']], [late.hotkey])
+            self.assertTrue(late_may_fetch())
+            self.assertEqual(client.get('/v1/validators').json()['configured'], [validator.hotkey])
+            self.assertEqual(change(owner, False).json()['added'], [])
+            self.assertFalse(late_may_fetch())
             # A hotkey cannot act as admin, even a configured validator.
             self.assertEqual(client.post('/v1/auth/challenge', json=dict(
                 hotkey=validator.hotkey, purpose='admin_disable_relaying')).status_code, 422)

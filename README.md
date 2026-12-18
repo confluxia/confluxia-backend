@@ -57,6 +57,8 @@ Each item identifies its source as ethereum or native. For native calls tx_hash 
 | `POST /v1/auth/challenge` | Public | A five-minute, one-use signing challenge for the requested action |
 | `POST /v1/miner/addresses` | Miner hotkey and EVM signatures | The newly attached address or its existing attachment to the same hotkey |
 | `POST /v1/miner/addresses/query` | Miner hotkey signature | The signer's attached addresses, per-address volume, and combined volume |
+| `POST /v1/admin/rewards/challenge`, then `POST /v1/admin/rewards/percent` | EVM signature of a relayer manager admin | Sets the gas reward percentage from 100 to 200. The challenge names the value, so the signature fixes it. `GET /v1/rewards` is public and returns the current value |
+| `GET /v1/validators`, `POST /v1/admin/validators/challenge`, then `POST /v1/admin/validators/change` | Listing is public. Changes need an EVM signature of a relayer manager admin | Adds or removes a validator hotkey with no restart. The challenge names the action and the hotkey. Hotkeys in `VALIDATOR_HOTKEYS` still apply, and only an environment change removes them |
 | `POST /v1/admin/relaying/challenge`, then `POST /v1/admin/relaying/enable` or `/disable` | EVM `personal_sign` signature (`evm_signature`) of a relayer manager admin (`DEFAULT_ADMIN_ROLE`). Hotkeys cannot act as admin | Switches relaying on or off for all miners. Request a challenge with the admin's `evm_address` and `enabled`, sign `message`, and send `challenge_id` and the signature. Disabled means no quotes, polls or acceptances; settled jobs are unaffected |
 | `POST /v1/miner/relayer/enable`, `POST /v1/miner/relayer/disable` | Miner hotkey signature (`enable_relayer`, `disable_relayer`) | Turns relaying on or off for every address linked to the hotkey. Returns `hotkey` and `relayer_enabled` |
 
@@ -74,17 +76,20 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 ## Rewards
 
-`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. They pay what each miner is owed, in TAO, for the 24 hours that end at the epoch's block:
+`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. Each miner is owed, in TAO:
 
-- **Traffic:** `(protocol fees + gas) * TRAFFIC_REWARD_PERCENT`. Gas counts for direct pool deposits and withdrawals sent by linked wallets. A protocol fee belongs to the withdrawal's recipient.
-- **Supply:** `deposit volume * SUPPLY_REWARD_BPS / 10000`. Deposit volume is the gross amount deposited over 24 hours by all EVM addresses linked to the hotkey. A miner can link any number of addresses, but an address belongs to one hotkey. Default 10 basis points.
+- **Gas reward:** `gas * percent / 100`. Gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at the block's base fee. The percentage is set by a relayer manager admin from 100 to 200 and defaults to `TRAFFIC_REWARD_PERCENT` (150).
+- **Fees:** protocol fees are tracked (`traffic_fees_wei`) but earn nothing for now.
 - **Relaying:** `gas of finalized relays * RELAY_REWARD_PERCENT * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is the operator's alpha at the current spot price. Frozen, paused or unregistered operators and relays to the miner's own linked wallets earn nothing.
+- **Total:** gas reward plus relaying.
 
-Miners are supply makers by default. Relaying is opt-in per hotkey: until the miner calls the enable endpoint, `relay/poll` and `relay/accept` answer 403 and `relay/quote` never picks its addresses. Disabling stops new assignments at once. Jobs already accepted can still settle and be rewarded.
+A miner can link any number of EVM addresses (1:N). Each address belongs to one hotkey.
 
-Both percentages default to 120 and the full stake to 100 TAO. Gas counts at the block's base fee, so paying a higher gas price earns nothing extra. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
+Relaying is opt-in per hotkey: until the miner calls `POST /v1/miner/relayer/enable`, `relay/poll` and `relay/accept` answer 403 and `relay/quote` never picks its addresses. Disabling stops new assignments at once. Jobs already accepted can still settle and be rewarded. A relayer manager admin can also switch relaying off for all miners.
 
-A weight is the amount owed divided by the subnet's miner emission over 24 hours. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it. If emission is too small, every miner gets the same fraction. Each epoch therefore pays a part of the last 24 hours, and a cost is repaid over the following day.
+The relaying percentage defaults to 120 and the full stake to 100 TAO. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
+
+A weight is the amount owed divided by the subnet's miner emission over the same epoch. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it. If emission is too small, every miner gets the same fraction. `POST /v1/miner/status` and `POST /v1/miner/evm/status` report the epoch in progress: everything after the last epoch's block.
 
 The endpoint answers 503 while the index is behind, or if the epoch, owner or miner emission cannot be read. The [validator](../validator/README.md) commits the weights.
 

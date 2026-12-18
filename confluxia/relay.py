@@ -18,7 +18,7 @@ from web3.exceptions import ContractLogicError
 from .abi import calldata
 from .auth import (AdminPurpose, SignedAttachment, SignedChallenge, consume_admin_challenge, consume_challenge,
                    issue_admin_challenge)
-from .config import EvmAddress, load_contracts
+from .config import EvmAddress, hotkey_public_key, load_contracts
 from .indexer import open_rpc
 from .views import load_state
 
@@ -129,6 +129,82 @@ def register(app, connection, settings):
         model_config = ConfigDict(extra='forbid')
         challenge_id: UUID
         evm_signature: str = Field(pattern=r'^0x[a-fA-F0-9]{130}$')
+
+    class PercentChallenge(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        evm_address: EvmAddress
+        percent: int = Field(ge=100, le=200)
+
+    class PercentSigned(AdminSigned):
+        percent: int = Field(ge=100, le=200)
+
+    class ValidatorChange(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        hotkey: str = Field(pattern=r'^5[1-9A-HJ-NP-Za-km-z]{47}$')
+        add: bool
+
+    class ValidatorChallenge(ValidatorChange):
+        evm_address: EvmAddress
+
+    class ValidatorSigned(AdminSigned, ValidatorChange):
+        pass
+
+    def check_hotkey(hotkey):
+        try:
+            hotkey_public_key(hotkey)
+        except ValueError:
+            raise HTTPException(422, 'Use a Bittensor SS58 address') from None
+
+    def validator_purpose(body):
+        return f"admin_validator_{'add' if body.add else 'remove'}_{body.hotkey}"
+
+    @app.get('/v1/validators')
+    async def validators(db=Depends(connection), cfg=Depends(settings)):
+        """Hotkeys that may fetch weights: those in the environment and those that an admin added."""
+        added = await db.fetch('SELECT hotkey, added_at FROM validator_hotkeys WHERE chain_id=$1 ORDER BY added_at',
+                               cfg.chain_id)
+        return dict(configured=sorted(cfg.validator_hotkeys), added=[dict(row) for row in added],
+                    permit_access=cfg.validator_permit_access)
+
+    @app.post('/v1/admin/validators/challenge')
+    async def validator_challenge(body: ValidatorChallenge, db=Depends(connection), cfg=Depends(settings)):
+        check_hotkey(body.hotkey)
+        return await issue_admin_challenge(db, cfg, validator_purpose(body), body.evm_address)
+
+    @app.post('/v1/admin/validators/change')
+    async def validator_change(body: ValidatorSigned, db=Depends(connection), cfg=Depends(settings)):
+        """Relayer manager admins only. Adds or removes a hotkey that may fetch weights, with no restart."""
+        check_hotkey(body.hotkey)
+        async with db.transaction():
+            admin = await consume_admin_challenge(db, cfg, validator_purpose(body), body.challenge_id, body.evm_signature)
+            if body.add:
+                await db.execute("""INSERT INTO validator_hotkeys(chain_id,hotkey,added_by) VALUES($1,$2,$3)
+                    ON CONFLICT DO NOTHING""", cfg.chain_id, body.hotkey, admin)
+            else:
+                await db.execute('DELETE FROM validator_hotkeys WHERE chain_id=$1 AND hotkey=$2', cfg.chain_id, body.hotkey)
+        return await validators(db, cfg)
+
+    @app.get('/v1/rewards')
+    async def rewards_config(db=Depends(connection), cfg=Depends(settings)):
+        """The gas reward multiplier that the owner set, in percent."""
+        from .rewards import traffic_percent
+        return dict(traffic_reward_percent=await traffic_percent(db, cfg), min_percent=100, max_percent=200)
+
+    # The percentage is part of the purpose, which the signed message names, so a signature fixes the value.
+    @app.post('/v1/admin/rewards/challenge')
+    async def percent_challenge(body: PercentChallenge, db=Depends(connection), cfg=Depends(settings)):
+        return await issue_admin_challenge(db, cfg, f'admin_traffic_percent_{body.percent}', body.evm_address)
+
+    @app.post('/v1/admin/rewards/percent')
+    async def set_percent(body: PercentSigned, db=Depends(connection), cfg=Depends(settings)):
+        """Relayer manager admins only. Sets the multiplier of the gas reward from 100 to 200 percent."""
+        async with db.transaction():
+            admin = await consume_admin_challenge(db, cfg, f'admin_traffic_percent_{body.percent}',
+                                                  body.challenge_id, body.evm_signature)
+            await db.execute("""INSERT INTO reward_settings(chain_id,traffic_percent,updated_by) VALUES($1,$2,$3)
+                ON CONFLICT(chain_id) DO UPDATE SET traffic_percent=$2,updated_by=$3,updated_at=now()""",
+                             cfg.chain_id, body.percent, admin)
+        return dict(traffic_reward_percent=body.percent)
 
     @app.post('/v1/admin/relaying/challenge')
     async def admin_challenge(body: AdminChallenge, db=Depends(connection), cfg=Depends(settings)):

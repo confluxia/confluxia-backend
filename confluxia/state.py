@@ -70,6 +70,9 @@ PRICE_FIELDS = {
 # No precompile exposes them. The key ends with the netuid as a little-endian u16.
 LAST_EPOCH_BLOCK = "0x658faa385070e074c85bf6b568cf055590010c37124c14146041452f9ffba0df"
 OWNER_HOTKEY = "0x658faa385070e074c85bf6b568cf055568b7553499633fe05caf4d8a51aefe5c"
+# SubtensorModule.Tempo, a u16. Testnet epochs are Tempo blocks apart: the last epoch blocks seen on SN727 were
+# 8684477 and 8684837 with a tempo of 360.
+TEMPO = "0x658faa385070e074c85bf6b568cf05557641384bb339f3758acddfd7053d3317"
 BLOCKS_PER_DAY = 7200
 SUBNET_FIELDS = {
     "min_allowed_weights": "getMinAllowedWeights(uint16)(uint16)",
@@ -158,13 +161,13 @@ def amounts(row: dict) -> dict:
     }
 
 
-def miner_emission(alpha_rao_per_block, alpha_price_wei, split) -> int | None:
-    """Value of the alpha that the subnet pays to miners in 24 hours."""
+def miner_emission(alpha_rao_per_block, alpha_price_wei, split, blocks=BLOCKS_PER_DAY) -> int | None:
+    """Value of the alpha that the subnet pays to miners over a number of blocks, by default 24 hours."""
     if None in (alpha_rao_per_block, alpha_price_wei, split):
         return None
     # Shares of [burn, recycle, owner, validator, miner] as fractions of 2**64 - 1.
     share = split[0][4]
-    return alpha_rao_per_block * BLOCKS_PER_DAY * alpha_price_wei * share // (10**9 * (2**64 - 1))
+    return alpha_rao_per_block * blocks * alpha_price_wei * share // (10**9 * (2**64 - 1))
 
 
 class StateReader:
@@ -242,7 +245,11 @@ class StateReader:
         market = take(prices)
         market["miner_emission_24h_wei"] = miner_emission(
             market["alpha_out_emission_rao"], market["alpha_price_wei"], result[split])
-        states = {"pools": {}, "subnet": amounts({"netuid": self.netuid, **market, **await self.epoch(eth, block)})}
+        epoch = await self.epoch(eth, block)
+        # What the subnet pays miners during one epoch. Weights pay each epoch's gas and fees out of it.
+        market["miner_emission_epoch_wei"] = epoch["epoch_blocks"] and miner_emission(
+            market["alpha_out_emission_rao"], market["alpha_price_wei"], result[split], epoch["epoch_blocks"])
+        states = {"pools": {}, "subnet": amounts({"netuid": self.netuid, **market, **epoch})}
         for address, group in pool_calls.items():
             row = take(group)
             balance = row.pop("balance")
@@ -288,14 +295,15 @@ class StateReader:
         try:
             request = eth.w3.provider.make_request
             block_hash = (await self.request(request, "chain_getBlockHash", [block]))["result"]
-            last, owner = [
+            last, owner, tempo = [
                 bytes.fromhex((await self.request(request, "state_getStorage", [key + suffix, block_hash]))["result"][2:])
-                for key in (LAST_EPOCH_BLOCK, OWNER_HOTKEY)
+                for key in (LAST_EPOCH_BLOCK, OWNER_HOTKEY, TEMPO)
             ]
-            return {"last_epoch_block": int.from_bytes(last, "little"), "owner_hotkey": ss58(owner)}
+            return {"last_epoch_block": int.from_bytes(last, "little"), "owner_hotkey": ss58(owner),
+                    "epoch_blocks": int.from_bytes(tempo, "little")}
         except Exception:
             logger.exception("Could not read the subnet epoch at block %s", block)
-            return {"last_epoch_block": None, "owner_hotkey": None}
+            return {"last_epoch_block": None, "owner_hotkey": None, "epoch_blocks": None}
 
     def manager_state(self, row, custody, admins, freezers):
         held, expected = custody or 0, row["recorded_custody_rao"]

@@ -199,3 +199,29 @@ CREATE TABLE IF NOT EXISTS relay_settings (
     updated_by text,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Owner-set multiplier of the gas reward, in percent. A missing row means the configured default.
+CREATE TABLE IF NOT EXISTS reward_settings (
+    chain_id bigint PRIMARY KEY,
+    traffic_percent integer NOT NULL CHECK (traffic_percent BETWEEN 100 AND 200),
+    updated_by text,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Web sessions of miners, opened by signing with a linked EVM wallet. Only a hash of the token is stored.
+CREATE TABLE IF NOT EXISTS evm_sessions (
+    token_hash bytea PRIMARY KEY,
+    chain_id bigint NOT NULL,
+    evm_address text NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evm_sessions_expiry_idx ON evm_sessions (expires_at);
+
+-- Validator hotkeys that an admin added from the web app. VALIDATOR_HOTKEYS from the environment still applies.
+CREATE TABLE IF NOT EXISTS validator_hotkeys (
+    chain_id bigint NOT NULL,
+    hotkey text NOT NULL,
+    added_by text NOT NULL,
+    added_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, hotkey)
+);

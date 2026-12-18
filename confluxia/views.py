@@ -1,14 +1,17 @@
 """Read-only endpoints for the frontend, miners and validators. All of them answer from PostgreSQL."""
+import hashlib
 import json
+import secrets
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from .activity import activity_page, hex_string
-from .auth import SignedChallenge, consume_challenge
+from .auth import SignedChallenge, consume_challenge, consume_evm_challenge, issue_evm_challenge
 from .config import EvmAddress, load_contracts
-from .rewards import allocate, reward_scores
+from .rewards import allocate, reward_scores, traffic_percent
 from .stats import miner_volume, snapshot
 
 # Bittensor produces a block every 12 seconds. Older state than this must not back a relay.
@@ -47,10 +50,11 @@ def pool_addresses(cfg) -> list[str]:
     return [c.address for c in load_contracts(cfg.contracts_file)[0].values() if c.trading_pool]
 
 
-async def scores_at(db, cfg, market, block, block_time) -> dict[str, dict]:
+async def scores_at(db, cfg, market, block, start_block) -> dict[str, dict]:
+    """Amounts owed for the blocks after start_block, up to block."""
     manager = await load_state(db, cfg.chain_id, "manager", fresh=True)
     return await reward_scores(
-        db, cfg, pool_addresses(cfg), manager["address"], int(market["alpha_price_wei"] or 0), block, block_time)
+        db, cfg, pool_addresses(cfg), manager["address"], int(market["alpha_price_wei"] or 0), block, start_block)
 
 
 async def epoch_weights(db, cfg) -> dict:
@@ -60,8 +64,9 @@ async def epoch_weights(db, cfg) -> dict:
     """
     market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
     # .get covers state that an older indexer stored.
-    epoch, owner, budget = (market.get(k) for k in ("last_epoch_block", "owner_hotkey", "miner_emission_24h_wei"))
-    if not epoch or not owner or not int(budget or 0):
+    epoch, owner, budget, length = (market.get(k) for k in (
+        "last_epoch_block", "owner_hotkey", "miner_emission_epoch_wei", "epoch_blocks"))
+    if not epoch or not owner or not length or not int(budget or 0):
         raise HTTPException(503, "The subnet's epoch, owner or miner emission is unavailable")
     key = cfg.chain_id, cfg.netuid, epoch
     stored = "SELECT data FROM epoch_weights WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3"
@@ -75,20 +80,24 @@ async def epoch_weights(db, cfg) -> dict:
             registered = {n["hotkey"] for n in graph["neurons"]}
             if owner not in registered:
                 raise HTTPException(503, "The subnet owner hotkey is not registered")
-            rows = await scores_at(db, cfg, market, epoch, block_time)
+            rows = await scores_at(db, cfg, market, epoch, epoch - length)
         weights = allocate({k: row["owed_wei"] for k, row in rows.items()}, registered, owner, int(budget))
         data = json.dumps({
-            "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "window": "24h",
-            "owner_hotkey": owner, "miner_emission_24h_wei": str(budget),
-            "traffic_reward_percent": cfg.traffic_reward_percent, "relay_reward_percent": cfg.relay_reward_percent,
-            "supply_reward_bps": cfg.supply_reward_bps,
+            "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "window": "epoch",
+            "epoch_blocks": length, "epoch_number": epoch // length, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
+            # Validators installed before epoch windows read this field. Only a log line uses it.
+            "miner_emission_24h_wei": str(market.get("miner_emission_24h_wei") or 0),
+            "traffic_reward_percent": await traffic_percent(db, cfg), "relay_reward_percent": cfg.relay_reward_percent,
             "relay_full_stake_tao": str(cfg.relay_full_stake_tao),
             "weights": [{"hotkey": hotkey, "weight": weight} for hotkey, weight in sorted(weights.items())],
             "scores": [{"hotkey": hotkey, **{k: str(v) for k, v in row.items()}} for hotkey, row in sorted(rows.items())],
         })
         await db.execute("INSERT INTO epoch_weights VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", *key, data)
         data = await db.fetchval(stored, *key)
-    return json.loads(data)
+    answer = json.loads(data)
+    # Weights stored before that field existed get it now.
+    answer.setdefault("miner_emission_24h_wei", str(market.get("miner_emission_24h_wei") or 0))
+    return answer
 
 
 async def relay_activity(db, cfg, manager) -> dict:
@@ -112,6 +121,20 @@ async def relay_activity(db, cfg, manager) -> dict:
            ) e ON e.relayer=s.operator
            WHERE s.chain_id=$1 GROUP BY s.operator""", cfg.chain_id, manager, pool_addresses(cfg))
     return {row["operator"]: {k: v for k, v in row.items() if k != "operator"} for row in rows}
+
+
+SESSION_HOURS = 24 * 7
+
+
+class EvmQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    evm_address: EvmAddress
+
+
+class EvmSigned(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    challenge_id: UUID
+    evm_signature: str = Field(pattern=r"^0x[a-fA-F0-9]{130}$")
 
 
 def register(app, connection, settings):
@@ -255,10 +278,7 @@ def register(app, connection, settings):
         await consume_challenge(db, cfg, "validator_weights", body)
         return await epoch_weights(db, cfg)
 
-    @app.post("/v1/miner/status")
-    async def miner_status(body: SignedChallenge, db=Db, cfg=Config):
-        """A miner's own registration, collateral, relay earnings and the traffic from its linked wallets."""
-        hotkey = (await consume_challenge(db, cfg, "miner_status", body))["hotkey"]
+    async def miner_report(db, cfg, hotkey):
         state = await load_state(db, cfg.chain_id, "manager")
         graph = await load_state(db, cfg.chain_id, "metagraph")
         manager = state["address"]
@@ -290,7 +310,14 @@ def register(app, connection, settings):
                       settled, tx FROM relay_jobs WHERE manager=$1 AND hotkey=$2 ORDER BY created DESC LIMIT 20""",
             manager, hotkey)
         market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
-        owed = (await scores_at(db, cfg, market, market["block_number"], market["block_time"])).get(hotkey)
+        # The epoch in progress: everything after the last epoch's block. Validators pay it at the next epoch.
+        since = market.get("last_epoch_block") or market["block_number"]
+        length = market.get("epoch_blocks")
+        # Epochs are Tempo blocks apart, so the closing block divided by the length counts them.
+        closed = length and since // length
+        owed = (await scores_at(db, cfg, market, market["block_number"], since)).get(hotkey)
+        # The epoch that finished last. Validators pay it with the weights of its closing block.
+        previous = length and (await scores_at(db, cfg, market, since, since - length)).get(hotkey)
         traffic = await miner_volume(db, await snapshot(db, cfg.chain_id), hotkey)
         relayer_enabled = bool(await db.fetchval(
             "SELECT relayer_enabled FROM miner_settings WHERE chain_id=$1 AND hotkey=$2", cfg.chain_id, hotkey))
@@ -298,7 +325,70 @@ def register(app, connection, settings):
             "hotkey": hotkey, "chain_id": cfg.chain_id, "relayer_enabled": relayer_enabled, "netuid": cfg.netuid, "block_number": state["block_number"],
             "neuron": next((n for n in graph["neurons"] if n["hotkey"] == hotkey), None),
             "metagraph_block": graph["block_number"], "operators": operators, "earnings": dict(earnings),
-            "reward_24h": owed and {k: str(v) for k, v in owed.items()},
+            "reward_epoch": owed and {k: str(v) for k, v in owed.items()},
+            "traffic_reward_percent": await traffic_percent(db, cfg),
+            "epoch_since_block": since, "epoch_blocks": length,
+            "epoch_number": closed and closed + 1, "last_epoch_number": closed,
+            "reward_last_epoch": previous and {k: str(v) for k, v in previous.items()},
             "traffic": traffic.model_dump(include={"windows", "addresses"}),
             "recent_jobs": [{**job, "tx": hex_string(job["tx"])} for job in jobs],
         }
+
+    @app.post("/v1/miner/status")
+    async def miner_status(body: SignedChallenge, db=Db, cfg=Config):
+        """A miner's own registration, collateral, relay earnings and the traffic from its linked wallets."""
+        hotkey = (await consume_challenge(db, cfg, "miner_status", body))["hotkey"]
+        return await miner_report(db, cfg, hotkey)
+
+    @app.post("/v1/miner/evm/challenge")
+    async def miner_evm_challenge(body: EvmQuery, db=Db, cfg=Config):
+        """Message for a miner's linked EVM wallet to sign in the web app."""
+        return await issue_evm_challenge(db, cfg, "evm_miner_status", body.evm_address)
+
+    async def evm_view(db, cfg, address):
+        hotkey = await db.fetchval(
+            "SELECT hotkey FROM miner_addresses WHERE chain_id=$1 AND evm_address=$2", cfg.chain_id, address)
+        if hotkey is None:
+            return {"linked": False, "registered": False}
+        graph = await load_state(db, cfg.chain_id, "metagraph")
+        if not any(n["hotkey"] == hotkey for n in graph["neurons"]):
+            return {"linked": True, "registered": False, "hotkey": hotkey}
+        return {"linked": True, "registered": True, **await miner_report(db, cfg, hotkey)}
+
+    def token_hash(token: str) -> bytes:
+        return hashlib.sha256(token.encode()).digest()
+
+    async def session_address(db, cfg, authorization: str | None) -> str:
+        scheme, _, token = (authorization or "").partition(" ")
+        address = scheme == "Bearer" and await db.fetchval(
+            """SELECT evm_address FROM evm_sessions WHERE token_hash=$1 AND chain_id=$2 AND expires_at > now()""",
+            token_hash(token), cfg.chain_id)
+        if not address:
+            raise HTTPException(401, "The session expired. Verify the wallet again.")
+        return address
+
+    @app.post("/v1/miner/evm/status")
+    async def miner_evm_status(body: EvmSigned, db=Db, cfg=Config):
+        """The report of the hotkey that the signing wallet is linked to. Only the wallet's owner sees the link.
+
+        Also opens a session, so that the web app does not ask for a signature on every visit.
+        """
+        address = await consume_evm_challenge(db, cfg, "evm_miner_status", body.challenge_id, body.evm_signature)
+        token = secrets.token_urlsafe(32)
+        await db.execute("DELETE FROM evm_sessions WHERE expires_at <= now()")
+        expires = await db.fetchval(
+            """INSERT INTO evm_sessions (token_hash, chain_id, evm_address, expires_at)
+               VALUES ($1, $2, $3, now() + make_interval(hours => $4)) RETURNING expires_at""",
+            token_hash(token), cfg.chain_id, address, SESSION_HOURS)
+        return {**await evm_view(db, cfg, address), "session": token, "session_expires_at": expires}
+
+    @app.post("/v1/miner/evm/report")
+    async def miner_evm_report(db=Db, cfg=Config, authorization: Annotated[str | None, Header()] = None):
+        """The same report, for a wallet with an open session."""
+        return await evm_view(db, cfg, await session_address(db, cfg, authorization))
+
+    @app.post("/v1/miner/evm/logout")
+    async def miner_evm_logout(db=Db, cfg=Config, authorization: Annotated[str | None, Header()] = None):
+        _, _, token = (authorization or "").partition(" ")
+        await db.execute("DELETE FROM evm_sessions WHERE token_hash=$1", token_hash(token))
+        return {"ok": True}
