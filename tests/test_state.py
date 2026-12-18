@@ -242,6 +242,46 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post("/v1/miner/evm/status", json={
                 "challenge_id": forged["challenge_id"], "evm_signature": "0x" + bytes(wrong.signature).hex()}).status_code, 401)
 
+    async def test_deregistered_hotkey_is_forgotten(self):
+        waiting = Signer()  # Linked before it ever registered.
+        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, waiting.wallet.address.lower(), waiting.hotkey)
+        await self.db.execute("INSERT INTO miner_settings VALUES ($1, $2, true)", CHAIN, self.miner.hotkey)
+        await self.db.execute("INSERT INTO evm_sessions VALUES ('t', $1, $2, now() + interval '1 hour')", CHAIN, self.operator)
+        await self.db.execute("INSERT INTO relay_operators VALUES ($1, $2, $3)", MANAGER, self.operator, self.miner.hotkey)
+        await self.refresh(Node(self.answers), 2)
+        self.assertEqual(await self.db.fetchval("SELECT count(*) FROM miner_addresses"), 2)
+
+        # The miner's UID now belongs to the other hotkey.
+        replaced = hotkey_public_key(self.validator.hotkey)
+        await self.refresh(Node({**self.answers, "getHotkey(uint16,uint16)(bytes32)": replaced}), 40)
+        self.assertEqual([r["hotkey"] for r in await self.db.fetch("SELECT hotkey FROM miner_addresses")], [waiting.hotkey])
+        for table in ("miner_settings", "evm_sessions"):
+            self.assertEqual(await self.db.fetchval(f"SELECT count(*) FROM {table}"), 0, table)
+        self.assertEqual(await self.db.fetchval("SELECT hotkey FROM relay_operators"), "-")
+
+    async def test_wallet_leaves_an_unregistered_hotkey(self):
+        old, new = Signer(), Signer()
+        new.wallet = old.wallet
+        with self.client() as client:
+            def attach(who):
+                challenge = client.post("/v1/auth/challenge", json={
+                    "hotkey": who.hotkey, "purpose": "attach_address", "evm_address": who.wallet.address})
+                if challenge.status_code != 200:
+                    return challenge.status_code
+                return client.post("/v1/miner/addresses", json=who.proof(client, "attach_address", True)).status_code
+
+            self.assertEqual(attach(old), 200)
+            # Without a metagraph nobody can be told to have left.
+            self.assertEqual(attach(new), 409)
+            await self.refresh(Node(self.answers))
+            self.assertEqual(attach(new), 200)
+            self.assertEqual([r["hotkey"] for r in await self.db.fetch(
+                "SELECT hotkey FROM miner_addresses WHERE evm_address=$1", old.wallet.address.lower())], [new.hotkey])
+            # A registered hotkey keeps its wallet.
+            taken = Signer()
+            taken.wallet = self.miner.wallet
+            self.assertEqual(attach(taken), 409)
+
     async def test_failures_do_not_overstate_collateral(self):
         failing = {k: v for k, v in self.answers.items() if not k.startswith(("capacity", "balance", "surplusTao"))}
         await self.refresh(Node({**failing, "getUid(uint16,bytes32)(bool,uint16)": (False, 0)}))

@@ -229,9 +229,9 @@ class BackendTest(unittest.TestCase):
             self.assertEqual(len(client.get("/v1/leaderboard?limit=1").json()["items"]), 1)
             duplicate_claim = Signer()
             duplicate_claim.wallet = alice.wallet
-            self.assertEqual(
-                client.post(attachment, json=duplicate_claim.proof(client, "attach_address", True)).status_code, 409,
-            )
+            refused = client.post("/v1/auth/challenge", json={
+                "hotkey": duplicate_claim.hotkey, "purpose": "attach_address", "evm_address": alice.wallet.address})
+            self.assertEqual(refused.status_code, 409)
 
             alice_query = alice.proof(client, "list_addresses")
             self.assertEqual(client.post("/v1/miner/status", json=alice_query).status_code, 401)

@@ -15,6 +15,7 @@ from .auth import (
 from .activity import activity_page
 from .config import EvmAddress, Settings
 from .db import initialize_schema
+from .miners import forget_hotkeys, registered_hotkeys
 from .stats import (
     AttachedAddress,
     MinerVolumeResponse,
@@ -147,6 +148,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
     ) -> ChallengeResponse:
+        # Refuse here, before anyone is asked to sign for a link that cannot be made.
+        if body.purpose == "attach_address":
+            holder = await connection.fetchval(
+                "SELECT hotkey FROM miner_addresses WHERE chain_id=$1 AND evm_address=$2",
+                config.chain_id, body.evm_address.lower())
+            if holder and holder != body.hotkey:
+                registered = await registered_hotkeys(connection, config.chain_id)
+                if not registered or holder in registered:
+                    raise HTTPException(409, "EVM address is already linked to another hotkey")
         return await issue_challenge(connection, config, body)
 
     @app.post("/v1/miner/addresses")
@@ -157,6 +167,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> AttachedAddress:
         async with connection.transaction():
             authorized = await consume_challenge(connection, config, "attach_address", body)
+            # The wallet signed this request, so it may leave a hotkey that is no longer on the subnet.
+            holder = await connection.fetchval(
+                "SELECT hotkey FROM miner_addresses WHERE chain_id=$1 AND evm_address=$2 FOR UPDATE",
+                config.chain_id, authorized["evm_address"])
+            if holder and holder != authorized["hotkey"]:
+                registered = await registered_hotkeys(connection, config.chain_id)
+                if registered and holder not in registered:
+                    await forget_hotkeys(connection, config.chain_id, [holder])
             row = await connection.fetchrow(
                 """INSERT INTO miner_addresses AS linked (chain_id, evm_address, hotkey)
                    VALUES ($1, $2, $3)

@@ -13,6 +13,7 @@ from scalecodec.utils.ss58 import ss58_encode
 
 from .abi import calldata
 from .config import hotkey_public_key
+from .miners import forget_hotkeys, registered_hotkeys
 
 logger = logging.getLogger(__name__)
 BATCH = 500
@@ -280,6 +281,12 @@ class StateReader:
             states["metagraph"] = await self.metagraph(eth, block, result[uid_count])
 
         async with connection.transaction():
+            if read_metagraph:
+                current = {n["hotkey"] for n in states["metagraph"]["neurons"]}
+                gone = await registered_hotkeys(connection, self.chain_id) - current
+                # Only hotkeys that were registered until now. One may link a wallet before it registers.
+                if current and gone:
+                    await forget_hotkeys(connection, self.chain_id, list(gone))
             await connection.executemany(
                 """INSERT INTO chain_state (chain_id, name, block_number, block_time, data) VALUES ($1,$2,$3,$4,$5)
                    ON CONFLICT (chain_id, name) DO UPDATE SET block_number=EXCLUDED.block_number,
