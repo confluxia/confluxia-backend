@@ -155,7 +155,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get('/v1/relay').json()['open'], False)
             self.assertFalse(client.get('/v1/relay').json()['enabled'])
             self.assertEqual(admin('enable', owner).json(), dict(relaying_enabled=True))
-            # The owner sets the gas reward multiplier from 100 to 200 percent, by signing a message that names it.
+            # The owner sets the fee reward rate from 100 to 200 percent, by signing a message that names it.
             def percent(who, value, signed=None):
                 challenge = client.post('/v1/admin/rewards/challenge', json=dict(evm_address=who.wallet.address, percent=value))
                 if challenge.status_code != 200:
@@ -164,15 +164,15 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 return client.post('/v1/admin/rewards/percent', json=dict(
                     challenge_id=challenge.json()['challenge_id'], percent=signed or value,
                     evm_signature='0x'+bytes(sig.signature).hex()))
-            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 150)
+            self.assertEqual(client.get('/v1/rewards').json()['fee_reward_percent'], 150)
             self.assertEqual(percent(owner, 99).status_code, 422)
             self.assertEqual(percent(owner, 201).status_code, 422)
             self.assertEqual(percent(miner, 120).status_code, 403)
             self.assertEqual(percent(owner, 120, signed=190).status_code, 401)
-            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 150)
-            self.assertEqual(percent(owner, 175).json(), dict(traffic_reward_percent=175))
-            self.assertEqual(client.get('/v1/rewards').json()['traffic_reward_percent'], 175)
-            self.assertEqual(percent(owner, 150).json(), dict(traffic_reward_percent=150))
+            self.assertEqual(client.get('/v1/rewards').json()['fee_reward_percent'], 150)
+            self.assertEqual(percent(owner, 175).json(), dict(fee_reward_percent=175))
+            self.assertEqual(client.get('/v1/rewards').json()['fee_reward_percent'], 175)
+            self.assertEqual(percent(owner, 150).json(), dict(fee_reward_percent=150))
             # Admins add and remove validator hotkeys without a restart.
             late = Signer()
             def late_may_fetch():

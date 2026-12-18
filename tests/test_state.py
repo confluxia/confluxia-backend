@@ -332,18 +332,18 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mine["reward_last_epoch"]["traffic_gas_wei"], "0") if mine["reward_last_epoch"] else None
             self.assertEqual(theirs["reward_last_epoch"]["traffic_gas_wei"], "3000")
             self.assertEqual((theirs["reward_epoch"]["traffic_gas_wei"], theirs["reward_epoch"]["gas_reward_wei"]),
-                             ("5000", str(50 * theirs["traffic_reward_percent"])))
-            self.assertIn(theirs["traffic_reward_percent"], (150, 200))
+                             ("5000", "5000"))
+            self.assertIn(theirs["fee_reward_percent"], (150, 200))
             return rows
 
         # At 0.001 TAO per alpha, 50,000 alpha is worth 50 TAO: half of the full stake.
         rows = await scores(50_000 * 10**9)
         self.assertEqual({k: int(v) for k, v in rows[other.hotkey].items() if k != "hotkey"}, {
-            "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "gas_reward_wei": 4500,
+            "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "gas_reward_wei": 3000, "fee_reward_wei": 1500,
             "traffic_reward_wei": 4500, "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4500})
-        # Fees earn nothing. The owner's percentage, from 100 to 200, scales the gas reward.
+        # Gas counts in full. The owner's rate, from 100 to 200, scales the fee.
         await self.db.execute("INSERT INTO reward_settings(chain_id, traffic_percent) VALUES ($1, 200)", CHAIN)
-        self.assertEqual((await scores(50_000 * 10**9))[other.hotkey]["gas_reward_wei"], "6000")
+        self.assertEqual((await scores(50_000 * 10**9))[other.hotkey]["fee_reward_wei"], "2000")
         await self.db.execute("DELETE FROM reward_settings")
         mine = rows[self.miner.hotkey]
         self.assertEqual((mine["relay_gas_wei"], mine["relay_reward_wei"]), ("10000", "6000"))
@@ -371,14 +371,14 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         await self.pay(20, ADMIN, 0)
         first = (await weights(Node(self.answers, owner=owner))).json()
         # One alpha per block at 0.001 TAO, over the epoch's 15 blocks. Miners get half, which is 0.0075 TAO,
-        # and this one is owed its gas of 0.0015 TAO at 150%.
+        # and this one is owed its gas of 0.0015 TAO at 100%.
         self.assertEqual((first["epoch_blocks"], first["window"]), (15, "epoch"))
         self.assertEqual(first["epoch_number"], 1)
         self.assertAlmostEqual(int(first["miner_emission_epoch_wei"]) / 10**18, 0.0075)
         found = {row["hotkey"]: row["weight"] for row in first["weights"]}
         self.assertEqual(found.keys(), {self.miner.hotkey, self.validator.hotkey})
-        self.assertAlmostEqual(found[self.miner.hotkey], 0.3)
-        self.assertAlmostEqual(found[self.validator.hotkey], 0.7)
+        self.assertAlmostEqual(found[self.miner.hotkey], 0.2)
+        self.assertAlmostEqual(found[self.validator.hotkey], 0.8)
         # A finished epoch never changes, even if prices do. The next one is calculated again.
         cheap = {**self.answers, "getAlphaPrice(uint16)(uint256)": 10**14}
         self.assertEqual((await weights(Node(cheap, owner=owner), 31)).json(), first)

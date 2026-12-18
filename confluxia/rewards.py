@@ -53,17 +53,17 @@ RELAY_GAS = """SELECT j.hotkey, sum(t.gas_cost_wei) AS amount,
     GROUP BY j.hotkey, j.operator, s.evidence, s.uid, s.alpha_rao"""
 
 
-async def traffic_percent(db, cfg) -> int:
-    """The owner's multiplier of the gas reward, from 100 to 200 percent."""
+async def fee_percent(db, cfg) -> int:
+    """The owner's rate for the fee reward, from 100 to 200 percent. The column keeps its old name."""
     value = await db.fetchval("SELECT traffic_percent FROM reward_settings WHERE chain_id=$1", cfg.chain_id)
-    return value if value is not None else cfg.traffic_reward_percent
+    return value if value is not None else cfg.fee_reward_percent
 
 
 async def reward_scores(db, cfg, pools, manager, alpha_price_wei, block, start_block) -> dict[str, dict]:
     """Return amounts per hotkey for the blocks after start_block, up to block. Operators are valued at their current stake."""
-    percent = await traffic_percent(db, cfg)
+    percent = await fee_percent(db, cfg)
     rows = defaultdict(lambda: dict.fromkeys(
-        ("traffic_fees_wei", "traffic_gas_wei", "gas_reward_wei", "traffic_reward_wei",
+        ("traffic_fees_wei", "traffic_gas_wei", "gas_reward_wei", "fee_reward_wei", "traffic_reward_wei",
          "relay_gas_wei", "relay_reward_wei"), 0))
     for row in await db.fetch(TRAFFIC_GAS, cfg.chain_id, pools, block, start_block):
         rows[row["hotkey"]]["traffic_gas_wei"] = int(row["amount"] or 0)
@@ -76,8 +76,9 @@ async def reward_scores(db, cfg, pools, manager, alpha_price_wei, block, start_b
         rows[row["hotkey"]]["relay_gas_wei"] += gas
         rows[row["hotkey"]]["relay_reward_wei"] += gas * cfg.relay_reward_percent * stake // (100 * full_stake)
     for row in rows.values():
-        row["gas_reward_wei"] = row["traffic_gas_wei"] * percent // 100
-        row["traffic_reward_wei"] = row["gas_reward_wei"]
+        row["gas_reward_wei"] = row["traffic_gas_wei"]
+        row["fee_reward_wei"] = row["traffic_fees_wei"] * percent // 100
+        row["traffic_reward_wei"] = row["gas_reward_wei"] + row["fee_reward_wei"]
         row["owed_wei"] = row["traffic_reward_wei"] + row["relay_reward_wei"]
     return dict(rows)
 

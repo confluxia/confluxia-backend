@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .activity import activity_page, hex_string
 from .auth import SignedChallenge, consume_challenge, consume_evm_challenge, issue_evm_challenge
 from .config import EvmAddress, load_contracts
-from .rewards import allocate, reward_scores, traffic_percent
+from .rewards import allocate, reward_scores, fee_percent
 from .stats import miner_volume, snapshot
 
 # Bittensor produces a block every 12 seconds. Older state than this must not back a relay.
@@ -87,7 +87,7 @@ async def epoch_weights(db, cfg) -> dict:
             "epoch_blocks": length, "epoch_number": epoch // length, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
             # Validators installed before epoch windows read this field. Only a log line uses it.
             "miner_emission_24h_wei": str(market.get("miner_emission_24h_wei") or 0),
-            "traffic_reward_percent": await traffic_percent(db, cfg), "relay_reward_percent": cfg.relay_reward_percent,
+            "fee_reward_percent": await fee_percent(db, cfg), "relay_reward_percent": cfg.relay_reward_percent,
             "relay_full_stake_tao": str(cfg.relay_full_stake_tao),
             "weights": [{"hotkey": hotkey, "weight": weight} for hotkey, weight in sorted(weights.items())],
             "scores": [{"hotkey": hotkey, **{k: str(v) for k, v in row.items()}} for hotkey, row in sorted(rows.items())],
@@ -326,7 +326,7 @@ def register(app, connection, settings):
             "neuron": next((n for n in graph["neurons"] if n["hotkey"] == hotkey), None),
             "metagraph_block": graph["block_number"], "operators": operators, "earnings": dict(earnings),
             "reward_epoch": owed and {k: str(v) for k, v in owed.items()},
-            "traffic_reward_percent": await traffic_percent(db, cfg),
+            "fee_reward_percent": await fee_percent(db, cfg),
             "epoch_since_block": since, "epoch_blocks": length,
             "epoch_number": closed and closed + 1, "last_epoch_number": closed,
             "reward_last_epoch": previous and {k: str(v) for k, v in previous.items()},

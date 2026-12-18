@@ -221,7 +221,7 @@ class BackendTest(unittest.TestCase):
             board = client.get("/v1/leaderboard").json()
             self.assertEqual([int(row["volume_wei"]) for row in board["items"]], [2 * DENOMINATION, DENOMINATION])
             self.assertEqual([row["hotkey"] for row in board["items"]], [alice.hotkey, bob.hotkey])
-            self.assertTrue(all(set(row) == {"hotkey", "volume_wei"} for row in board["items"]))
+            self.assertTrue(all(set(row) == {"hotkey", "volume_wei", "uid", "reward_wei", "actual_reward_wei"} for row in board["items"]))
             self.assertNotIn(alice.wallet.address.lower(), json.dumps(board).lower())
             self.assertEqual(client.get("/v1/miner/addresses/query").status_code, 405)
             self.assertEqual(client.post("/v1/miner/addresses/query", json={"hotkey": alice.hotkey}).status_code, 422)

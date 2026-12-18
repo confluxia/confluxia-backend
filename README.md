@@ -78,7 +78,8 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 `POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. Each miner is owed, in TAO:
 
-- **Gas reward:** `gas * percent / 100`. Gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at the block's base fee. The percentage is set by a relayer manager admin from 100 to 200 and defaults to `TRAFFIC_REWARD_PERCENT` (150).
+- **Gas reward:** the gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at 100%.
+- **Fee reward:** `fee * rate / 100`. The fee is the protocol fee of the miner's own withdrawals, so bigger pools pay more. A relayer manager admin sets the rate from 100 to 200. It defaults to `FEE_REWARD_PERCENT` (150).
 - **Fees:** protocol fees are tracked (`traffic_fees_wei`) but earn nothing for now.
 - **Relaying:** `gas of finalized relays * RELAY_REWARD_PERCENT * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is the operator's alpha at the current spot price. Frozen, paused or unregistered operators and relays to the miner's own linked wallets earn nothing.
 - **Total:** gas reward plus relaying.

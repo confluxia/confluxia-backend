@@ -187,24 +187,24 @@ def register(app, connection, settings):
     @app.get('/v1/rewards')
     async def rewards_config(db=Depends(connection), cfg=Depends(settings)):
         """The gas reward multiplier that the owner set, in percent."""
-        from .rewards import traffic_percent
-        return dict(traffic_reward_percent=await traffic_percent(db, cfg), min_percent=100, max_percent=200)
+        from .rewards import fee_percent
+        return dict(fee_reward_percent=await fee_percent(db, cfg), min_percent=100, max_percent=200)
 
     # The percentage is part of the purpose, which the signed message names, so a signature fixes the value.
     @app.post('/v1/admin/rewards/challenge')
     async def percent_challenge(body: PercentChallenge, db=Depends(connection), cfg=Depends(settings)):
-        return await issue_admin_challenge(db, cfg, f'admin_traffic_percent_{body.percent}', body.evm_address)
+        return await issue_admin_challenge(db, cfg, f'admin_fee_percent_{body.percent}', body.evm_address)
 
     @app.post('/v1/admin/rewards/percent')
     async def set_percent(body: PercentSigned, db=Depends(connection), cfg=Depends(settings)):
         """Relayer manager admins only. Sets the multiplier of the gas reward from 100 to 200 percent."""
         async with db.transaction():
-            admin = await consume_admin_challenge(db, cfg, f'admin_traffic_percent_{body.percent}',
+            admin = await consume_admin_challenge(db, cfg, f'admin_fee_percent_{body.percent}',
                                                   body.challenge_id, body.evm_signature)
             await db.execute("""INSERT INTO reward_settings(chain_id,traffic_percent,updated_by) VALUES($1,$2,$3)
                 ON CONFLICT(chain_id) DO UPDATE SET traffic_percent=$2,updated_by=$3,updated_at=now()""",
                              cfg.chain_id, body.percent, admin)
-        return dict(traffic_reward_percent=body.percent)
+        return dict(fee_reward_percent=body.percent)
 
     @app.post('/v1/admin/relaying/challenge')
     async def admin_challenge(body: AdminChallenge, db=Depends(connection), cfg=Depends(settings)):

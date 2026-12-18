@@ -123,8 +123,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  AND e.block_time <= statement_timestamp()
                GROUP BY a.hotkey ORDER BY volume DESC, a.hotkey LIMIT $2""", config.chain_id, limit,
         )
-        return {"chain_id": config.chain_id, "window": "24h", "items": [
-            {"hotkey": row["hotkey"], "volume_wei": str(int(row["volume"]))} for row in rows
+        # The UID and the last finished epoch's reward. Both are left out when the chain state is unavailable.
+        uids, owed, paid, epoch = {}, {}, {}, None
+        try:
+            from .views import epoch_weights, load_state
+            uids = {n["hotkey"]: n["uid"] for n in (await load_state(connection, config.chain_id, "metagraph"))["neurons"]}
+            last = await epoch_weights(connection, config)
+            epoch = last["epoch_number"]
+            budget = int(last["miner_emission_epoch_wei"])
+            owed = {r["hotkey"]: int(r["owed_wei"]) for r in last["scores"]}
+            paid = {w["hotkey"]: int(w["weight"] * budget) for w in last["weights"]}
+        except Exception:
+            pass
+        return {"chain_id": config.chain_id, "window": "24h", "epoch_number": epoch, "items": [
+            {"hotkey": row["hotkey"], "volume_wei": str(int(row["volume"])), "uid": uids.get(row["hotkey"]),
+             "reward_wei": str(owed.get(row["hotkey"], 0)) if epoch else None,
+             "actual_reward_wei": str(paid.get(row["hotkey"], 0)) if epoch else None} for row in rows
         ]}
 
     @app.post("/v1/auth/challenge")
