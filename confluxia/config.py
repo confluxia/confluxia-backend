@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     validator_permit_access: bool = False
     traffic_reward_percent: int = Field(default=120, ge=0, le=1000)
     relay_reward_percent: int = Field(default=120, ge=0, le=1000)
+    # Reward for supply: basis points of the 24-hour deposit volume of a miner's linked EVM addresses.
+    supply_reward_bps: int = Field(default=10, ge=0, le=10_000)
     relay_full_stake_tao: Decimal = Field(default=Decimal(100), ge=Decimal("0.000000001"), le=10**7)
     relay_manager: EvmAddress | None = None
     rpc_url: str = "http://nginx/rpc"

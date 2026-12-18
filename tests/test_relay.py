@@ -46,7 +46,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await db.execute(f'SET search_path={schema}')
         await initialize_schema(db)
         manager, recipient = '0x'+'01'*20, '0x'+'02'*20
-        miner, validator = Signer(), Signer()
+        miner, validator, owner = Signer(), Signer(), Signer()
         wallet = miner.wallet
         op = wallet.address.lower()
         await db.execute(f"""INSERT INTO indexed_chains VALUES({chain},'');
@@ -62,7 +62,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         async def stake(capacity, uid=3):
             await db.execute("""INSERT INTO operator_state VALUES($1,$2,1,1,1,$3,0,NULL,0,$4)
                 ON CONFLICT(chain_id,operator) DO UPDATE SET capacity_wei=$3,uid=$4""", chain, op, capacity, uid)
-        state = dict(address=manager, netuid=netuid)
+        state = dict(address=manager, netuid=netuid, admins=[owner.wallet.address])
         await put('manager', state)
         await put('pools', {pool: dict(manager=manager, denomination_wei=str(10**18))})
         await put('metagraph', dict(neurons=[dict(uid=3, hotkey=miner.hotkey, validator_permit=False)]))
@@ -73,6 +73,11 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 return client.post('/v1/relay/'+path,json=args)
             self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code,403)
             client.post('/v1/miner/addresses',json=miner.proof(client,'attach_address',True)).raise_for_status()
+            def switch(path):
+                return client.post('/v1/miner/relayer/'+path, json=miner.proof(client, path+'_relayer'))
+            # Miners are supply makers until they opt in to relaying.
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 403)
+            self.assertEqual(switch('enable').json(), dict(hotkey=miner.hotkey, relayer_enabled=True))
             for setup, code in [((10**18, None), 409), ((0, 3), 409)]:
                 await stake(*setup)
                 self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, code)
@@ -123,6 +128,37 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             totals=client.get('/v1/relay/totals').json()
             self.assertEqual(totals,dict(netuid=netuid,jobs=1,volume=str(10**18),relay=q['fee'],protocol='17'))
             abandoned=post('quote',pool=pool,recipient=recipient).json()
+            # Disabling stops new quotes and acceptance, and enabling restores them.
+            self.assertEqual(switch('disable').json()['relayer_enabled'], False)
+            self.assertEqual(post('quote',pool=pool,recipient=recipient).status_code,503)
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 403)
+            self.assertEqual(switch('enable').json()['relayer_enabled'], True)
+            # Only on-chain admins of the manager can switch relaying off for everyone, by signing with their EVM key.
+            def admin(path, who):
+                challenge = client.post('/v1/admin/relaying/challenge',
+                                        json=dict(evm_address=who.wallet.address, enabled=path == 'enable'))
+                if challenge.status_code != 200:
+                    return challenge
+                signed = who.wallet.sign_message(encode_defunct(text=challenge.json()['message']))
+                return client.post('/v1/admin/relaying/'+path, json=dict(
+                    challenge_id=challenge.json()['challenge_id'], evm_signature='0x'+bytes(signed.signature).hex()))
+            self.assertEqual(admin('disable', validator).status_code, 403)
+            self.assertEqual(admin('disable', miner).status_code, 403)
+            forged = client.post('/v1/admin/relaying/challenge',
+                                 json=dict(evm_address=owner.wallet.address, enabled=False)).json()
+            other_sig = validator.wallet.sign_message(encode_defunct(text=forged['message']))
+            self.assertEqual(client.post('/v1/admin/relaying/disable', json=dict(
+                challenge_id=forged['challenge_id'], evm_signature='0x'+bytes(other_sig.signature).hex())).status_code, 401)
+            self.assertEqual(admin('disable', owner).json(), dict(relaying_enabled=False))
+            self.assertEqual(post('quote',pool=pool,recipient=recipient).status_code,503)
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 403)
+            self.assertEqual(client.get('/v1/relay').json()['open'], False)
+            self.assertFalse(client.get('/v1/relay').json()['enabled'])
+            self.assertEqual(admin('enable', owner).json(), dict(relaying_enabled=True))
+            # A hotkey cannot act as admin, even a configured validator.
+            self.assertEqual(client.post('/v1/auth/challenge', json=dict(
+                hotkey=validator.hotkey, purpose='admin_disable_relaying')).status_code, 422)
+            self.assertIsNone(post('poll', **miner.proof(client, 'relay_poll', True)).json())
             await db.execute("UPDATE relay_jobs SET deadline=now()-interval '5 minutes' WHERE state='quoted'")
             await reconcile(db,chain)
             self.assertEqual(post('status',token=abandoned['token']).json()['state'],'expired')

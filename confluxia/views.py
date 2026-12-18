@@ -81,6 +81,7 @@ async def epoch_weights(db, cfg) -> dict:
             "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "window": "24h",
             "owner_hotkey": owner, "miner_emission_24h_wei": str(budget),
             "traffic_reward_percent": cfg.traffic_reward_percent, "relay_reward_percent": cfg.relay_reward_percent,
+            "supply_reward_bps": cfg.supply_reward_bps,
             "relay_full_stake_tao": str(cfg.relay_full_stake_tao),
             "weights": [{"hotkey": hotkey, "weight": weight} for hotkey, weight in sorted(weights.items())],
             "scores": [{"hotkey": hotkey, **{k: str(v) for k, v in row.items()}} for hotkey, row in sorted(rows.items())],
@@ -97,7 +98,10 @@ async def relay_activity(db, cfg, manager) -> dict:
                   count(e.fee) FILTER (WHERE e.recent) AS relays_24h,
                   coalesce(sum(e.fee) FILTER (WHERE e.recent), 0)::text AS fees_wei_24h,
                   EXISTS (SELECT FROM relay_operators r WHERE r.manager=$2 AND r.operator=s.operator
-                          AND NOT r.paused AND r.seen > now() - interval '30 seconds') AS online
+                          AND NOT r.paused AND r.seen > now() - interval '30 seconds'
+                          AND EXISTS (SELECT FROM miner_settings g WHERE g.chain_id=$1 AND g.hotkey=r.hotkey
+                                      AND g.relayer_enabled)
+                          AND coalesce((SELECT enabled FROM relay_settings WHERE chain_id=$1), true)) AS online
            FROM operator_state s LEFT JOIN (
                SELECT l.arguments->>'relayer' AS relayer, (l.arguments->>'fee')::numeric AS fee,
                       b.block_time > now() - interval '24 hours' AS recent
@@ -288,8 +292,10 @@ def register(app, connection, settings):
         market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
         owed = (await scores_at(db, cfg, market, market["block_number"], market["block_time"])).get(hotkey)
         traffic = await miner_volume(db, await snapshot(db, cfg.chain_id), hotkey)
+        relayer_enabled = bool(await db.fetchval(
+            "SELECT relayer_enabled FROM miner_settings WHERE chain_id=$1 AND hotkey=$2", cfg.chain_id, hotkey))
         return {
-            "hotkey": hotkey, "chain_id": cfg.chain_id, "netuid": cfg.netuid, "block_number": state["block_number"],
+            "hotkey": hotkey, "chain_id": cfg.chain_id, "relayer_enabled": relayer_enabled, "netuid": cfg.netuid, "block_number": state["block_number"],
             "neuron": next((n for n in graph["neurons"] if n["hotkey"] == hotkey), None),
             "metagraph_block": graph["block_number"], "operators": operators, "earnings": dict(earnings),
             "reward_24h": owed and {k: str(v) for k, v in owed.items()},

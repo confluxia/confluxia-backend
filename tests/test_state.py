@@ -260,7 +260,10 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             return {"to": recipient, "nullifierHash": HASH, "relayer": self.operator, "fee": "777"}
 
         fee = {"source": POOL, "amount": "500"}
-        await self.pay(10, wallet, 1000, Deposit={"leafIndex": "7"})
+        deposit = await self.pay(10, wallet, 1000, Deposit={"leafIndex": "7"})
+        await self.db.execute(
+            """INSERT INTO volume_events SELECT $1, $2, 0, block_time, $3, true, $4 FROM indexed_blocks
+               WHERE chain_id=$1 AND number=10""", CHAIN, deposit, wallet, 10**18)
         await self.pay(11, wallet, 2000, ProtocolFeeAccrued=fee, Withdrawal=withdrawal(wallet))
         # None of these earn anything: too old, no pool event, or an unlinked sender and recipient.
         await self.pay(12, wallet, 9999, age="25 hours", Deposit={"leafIndex": "8"})
@@ -294,7 +297,18 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         rows = await scores(50_000 * 10**9)
         self.assertEqual({k: int(v) for k, v in rows[other.hotkey].items() if k != "hotkey"}, {
             "traffic_fees_wei": 1000, "traffic_gas_wei": 3000, "traffic_reward_wei": 4800,
-            "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4800})
+            "supply_volume_wei": 10**18, "supply_reward_wei": 10**15,
+            "relay_gas_wei": 0, "relay_reward_wei": 0, "owed_wei": 4800 + 10**15})
+        # Every linked address counts toward the hotkey's supply.
+        second = "0x" + "77" * 20
+        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, second, other.hotkey)
+        extra = await self.pay(18, second, 0, age="2 hours", Deposit={"leafIndex": "10"})
+        await self.db.execute(
+            """INSERT INTO volume_events SELECT $1, $2, 0, block_time, $3, true, $4 FROM indexed_blocks
+               WHERE chain_id=$1 AND number=18""", CHAIN, extra, second, 10**18)
+        rows = await scores(50_000 * 10**9, supply_reward_bps=20)
+        self.assertEqual((rows[other.hotkey]["supply_volume_wei"], rows[other.hotkey]["supply_reward_wei"]),
+                         (str(2 * 10**18), str(4 * 10**15)))
         mine = rows[self.miner.hotkey]
         self.assertEqual((mine["relay_gas_wei"], mine["relay_reward_wei"]), ("10000", "6000"))
         self.assertEqual((mine["traffic_fees_wei"], mine["traffic_gas_wei"]), ("500", "0"))

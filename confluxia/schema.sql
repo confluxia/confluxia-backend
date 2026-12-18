@@ -182,3 +182,20 @@ CREATE TABLE IF NOT EXISTS epoch_weights (
 );
 -- Surplus TAO credited to the position. Only redeemTao pays it.
 ALTER TABLE operator_state ADD COLUMN IF NOT EXISTS claimable_tao_wei numeric(78,0) NOT NULL DEFAULT 0;
+
+-- Miner-level switches, keyed by hotkey. A miner is a supply maker by default and relays only after opting in.
+CREATE TABLE IF NOT EXISTS miner_settings (
+    chain_id bigint NOT NULL,
+    hotkey text NOT NULL,
+    relayer_enabled boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, hotkey)
+);
+
+-- Owner kill switch for relaying across all miners. A missing row means enabled.
+CREATE TABLE IF NOT EXISTS relay_settings (
+    chain_id bigint PRIMARY KEY,
+    enabled boolean NOT NULL DEFAULT true,
+    updated_by text,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);

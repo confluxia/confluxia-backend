@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -11,7 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .config import EvmAddress, Settings, hotkey_public_key
 
-Purpose = Literal["attach_address", "list_addresses", "validator_weights", "relay_poll", "miner_status"]
+Purpose = Literal["attach_address", "list_addresses", "validator_weights", "relay_poll", "miner_status",
+                 "enable_relayer", "disable_relayer"]
+# Admin actions are signed by an EVM wallet, never by a hotkey.
+AdminPurpose = Literal["admin_enable_relaying", "admin_disable_relaying"]
 CHALLENGE_LIFETIME_SECONDS = 300
 ZERO_ADDRESS = "0x" + "0" * 40
 
@@ -137,3 +141,49 @@ async def consume_challenge(connection, settings: Settings, purpose: Purpose, pr
     if consumed is None:
         raise HTTPException(401, "Invalid or expired challenge")
     return challenge
+
+
+async def is_chain_admin(connection, settings: Settings, address: str) -> bool:
+    """Whether the address holds DEFAULT_ADMIN_ROLE on the relayer manager, as the indexer last read it."""
+    data = await connection.fetchval(
+        "SELECT data FROM chain_state WHERE chain_id=$1 AND name='manager' AND block_time > now() - interval '120 seconds'",
+        settings.chain_id)
+    return data is not None and address.lower() in {a.lower() for a in json.loads(data).get("admins", [])}
+
+
+async def issue_admin_challenge(connection, settings: Settings, purpose: AdminPurpose, address: str) -> ChallengeResponse:
+    """Admin actions are signed by an EVM wallet only. The hotkey column holds a dash."""
+    if not await is_chain_admin(connection, settings, address):
+        raise HTTPException(403, "Admin access denied")
+    await connection.execute("DELETE FROM auth_challenges WHERE expires_at <= statement_timestamp()")
+    challenge = await connection.fetchrow(
+        """INSERT INTO auth_challenges (id, chain_id, hotkey, purpose, evm_address, audience, expires_at)
+           VALUES ($1, $2, '-', $3, $4, $5, date_trunc('second', statement_timestamp()) + make_interval(secs => $6))
+           RETURNING *""",
+        uuid4(), settings.chain_id, purpose, address.lower(), settings.auth_audience, CHALLENGE_LIFETIME_SECONDS)
+    return ChallengeResponse(
+        challenge_id=challenge["id"], expires_at=challenge["expires_at"], message=challenge_message(challenge))
+
+
+async def consume_admin_challenge(connection, settings: Settings, purpose: AdminPurpose, challenge_id: UUID,
+                                  signature: str) -> str:
+    """Return the admin's address after checking its EIP-191 signature and its role."""
+    challenge = await connection.fetchrow(
+        """SELECT * FROM auth_challenges WHERE id=$1 AND chain_id=$2 AND purpose=$3 AND audience=$4
+           AND expires_at > statement_timestamp()""",
+        challenge_id, settings.chain_id, purpose, settings.auth_audience)
+    if challenge is None:
+        raise HTTPException(401, "Invalid or expired challenge")
+    try:
+        signer = Account.recover_message(
+            encode_defunct(primitive=challenge_message(challenge).encode("utf-8")), signature=signature)
+    except (BadSignature, ValueError):
+        raise HTTPException(401, "Invalid EVM signature") from None
+    if signer.lower() != challenge["evm_address"]:
+        raise HTTPException(401, "Invalid EVM signature")
+    if not await is_chain_admin(connection, settings, signer):
+        raise HTTPException(403, "Admin access denied")
+    if await connection.fetchval("DELETE FROM auth_challenges WHERE id=$1 AND expires_at > statement_timestamp() RETURNING id",
+                                 challenge_id) is None:
+        raise HTTPException(401, "Invalid or expired challenge")
+    return signer.lower()

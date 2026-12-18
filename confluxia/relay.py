@@ -16,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from web3.exceptions import ContractLogicError
 
 from .abi import calldata
-from .auth import SignedAttachment, consume_challenge
+from .auth import (AdminPurpose, SignedAttachment, SignedChallenge, consume_admin_challenge, consume_challenge,
+                   issue_admin_challenge)
 from .config import EvmAddress, load_contracts
 from .indexer import open_rpc
 from .views import load_state
@@ -99,6 +100,16 @@ async def available(db, chain_id, manager, operator):
     return int(capacity) - int(reserved)
 
 
+async def relaying_open(db, chain_id):
+    """False once an admin has switched relaying off for all miners."""
+    return await db.fetchval('SELECT enabled FROM relay_settings WHERE chain_id=$1', chain_id) is not False
+
+
+async def relayer_enabled(db, chain_id, hotkey):
+    return await relaying_open(db, chain_id) and bool(await db.fetchval(
+        'SELECT relayer_enabled FROM miner_settings WHERE chain_id=$1 AND hotkey=$2', chain_id, hotkey))
+
+
 async def fresh(db, chain_id):
     check(await db.fetchval("""SELECT block_time > now()-interval '120 seconds'
         FROM indexed_blocks WHERE chain_id=$1 ORDER BY number DESC LIMIT 1""", chain_id), 'Indexer behind', 503)
@@ -109,9 +120,46 @@ def register(app, connection, settings):
         check(cfg.relay_manager, 'Relays disabled', 503)
         return cfg
 
+    class AdminChallenge(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        evm_address: EvmAddress
+        enabled: bool
+
+    class AdminSigned(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        challenge_id: UUID
+        evm_signature: str = Field(pattern=r'^0x[a-fA-F0-9]{130}$')
+
+    @app.post('/v1/admin/relaying/challenge')
+    async def admin_challenge(body: AdminChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Message for a relayer manager admin to sign with its EVM wallet."""
+        purpose: AdminPurpose = 'admin_enable_relaying' if body.enabled else 'admin_disable_relaying'
+        return await issue_admin_challenge(db, cfg, purpose, body.evm_address)
+
+    async def admin_switch(body, cfg, db, value):
+        purpose: AdminPurpose = 'admin_enable_relaying' if value else 'admin_disable_relaying'
+        async with db.transaction():
+            admin = await consume_admin_challenge(db, cfg, purpose, body.challenge_id, body.evm_signature)
+            await db.execute("""INSERT INTO relay_settings(chain_id,enabled,updated_by) VALUES($1,$2,$3)
+                ON CONFLICT(chain_id) DO UPDATE SET enabled=$2,updated_by=$3,updated_at=now()""",
+                             cfg.chain_id, value, admin)
+        return dict(relaying_enabled=value)
+
+    @app.post('/v1/admin/relaying/enable')
+    async def admin_enable(body: AdminSigned, db=Depends(connection), cfg=Depends(settings)):
+        """Relayer manager admins only. Lets miners that opted in relay again."""
+        return await admin_switch(body, cfg, db, True)
+
+    @app.post('/v1/admin/relaying/disable')
+    async def admin_disable(body: AdminSigned, db=Depends(connection), cfg=Depends(settings)):
+        """Relayer manager admins only. Stops new relay assignments for every miner at once."""
+        return await admin_switch(body, cfg, db, False)
+
     @app.get('/v1/relay')
-    async def info(cfg=Depends(settings)):
-        return dict(enabled=bool(cfg.relay_manager), netuid=cfg.netuid, fee_bps=BPS)
+    async def info(db=Depends(connection), cfg=Depends(settings)):
+        open_ = await relaying_open(db, cfg.chain_id)
+        return dict(enabled=bool(cfg.relay_manager) and open_, configured=bool(cfg.relay_manager), open=open_,
+                    netuid=cfg.netuid, fee_bps=BPS)
 
     @app.get('/v1/relay/totals')
     async def totals(db=Depends(connection), cfg=Depends(enabled)):
@@ -122,12 +170,30 @@ def register(app, connection, settings):
                                 cfg.relay_manager.lower())
         return dict(netuid=cfg.netuid, **row)
 
+    async def switch(body, cfg, db, purpose, value):
+        hotkey = (await consume_challenge(db, cfg, purpose, body))['hotkey']
+        await db.execute("""INSERT INTO miner_settings(chain_id,hotkey,relayer_enabled) VALUES($1,$2,$3)
+            ON CONFLICT(chain_id,hotkey) DO UPDATE SET relayer_enabled=$3,updated_at=now()""",
+                         cfg.chain_id, hotkey, value)
+        return dict(hotkey=hotkey, relayer_enabled=value)
+
+    @app.post('/v1/miner/relayer/enable')
+    async def enable_relayer(body: SignedChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Opt the signing miner into relaying. Its linked addresses may then poll for jobs."""
+        return await switch(body, cfg, db, 'enable_relayer', True)
+
+    @app.post('/v1/miner/relayer/disable')
+    async def disable_relayer(body: SignedChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Stop new assignments to the signing miner. Jobs already accepted may still settle."""
+        return await switch(body, cfg, db, 'disable_relayer', False)
+
     @app.post('/v1/relay/poll')
     async def poll(body: SignedAttachment, db=Depends(connection), cfg=Depends(enabled)):
         auth = await consume_challenge(db, cfg, 'relay_poll', body)
         op, key, manager = auth['evm_address'], auth['hotkey'], cfg.relay_manager.lower()
         check(await db.fetchval('SELECT 1 FROM miner_addresses WHERE chain_id=$3 AND evm_address=$1 AND hotkey=$2',
                                 op, key, cfg.chain_id), 'Link operator first', 403)
+        check(await relayer_enabled(db, cfg.chain_id, key), 'Relaying is disabled for this miner', 403)
         await current_manager(db, cfg)
         async with db.transaction():
             row = await db.fetchrow("""INSERT INTO relay_operators(manager,operator,hotkey)
@@ -148,6 +214,7 @@ def register(app, connection, settings):
     async def quote(body: Quote, db=Depends(connection), cfg=Depends(enabled)):
         pool, recipient, manager = body.pool.lower(), body.recipient.lower(), cfg.relay_manager.lower()
         check(pool in pools(cfg.contracts_file) and int(recipient, 16), 'Invalid pool or recipient', 422)
+        check(await relaying_open(db, cfg.chain_id), 'Relaying is switched off', 503)
         await current_manager(db, cfg)
         state = (await load_state(db, cfg.chain_id, 'pools', fresh=True)).get(pool)
         check(state and state['manager'] == manager, 'Pool uses another manager', 503)
@@ -155,9 +222,11 @@ def register(app, connection, settings):
             amount = int(state['denomination_wei'])
             check(amount > 0, 'Invalid pool denomination', 503)
             fee = amount * BPS // 10000
-            candidates = await db.fetch("""SELECT * FROM relay_operators WHERE manager=$1 AND NOT paused
-                AND seen>now()-interval '30 seconds' AND operator<>$2 ORDER BY random() LIMIT 8""",
-                                        manager, recipient)
+            candidates = await db.fetch("""SELECT o.* FROM relay_operators o
+                JOIN miner_settings g ON g.chain_id=$3 AND g.hotkey=o.hotkey AND g.relayer_enabled
+                WHERE o.manager=$1 AND NOT o.paused
+                AND o.seen>now()-interval '30 seconds' AND o.operator<>$2 ORDER BY random() LIMIT 8""",
+                                        manager, recipient, cfg.chain_id)
             for miner in candidates:
                 op, key = miner['operator'], miner['hotkey']
                 if not await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
@@ -219,6 +288,7 @@ def register(app, connection, settings):
             check(await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
                 AND NOT paused FOR UPDATE""", manager, op))
             check(await available(db, cfg.chain_id, manager, op) >= 0)
+            check(await relayer_enabled(db, cfg.chain_id, j['hotkey']), 'Relaying is disabled for this miner', 403)
             check(await db.fetchval("""UPDATE relay_jobs SET state='accepted',acceptance=$2
                 WHERE id=$1 AND deadline>clock_timestamp()+interval '10 seconds' RETURNING true""",
                 body.id, body.signature))

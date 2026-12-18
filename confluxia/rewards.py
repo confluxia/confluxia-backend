@@ -4,6 +4,7 @@ Each epoch pays a share of the previous 24 hours, so an expensive hour is repaid
 instead of being cut off at one epoch's emission.
 
 Traffic:  (protocol fees + gas of pool transactions from linked wallets) * TRAFFIC_REWARD_PERCENT
+Supply:    deposit volume of linked wallets * SUPPLY_REWARD_BPS / 10000
 Relaying: gas of finalized relays * RELAY_REWARD_PERCENT * min(1, operator's stake / RELAY_FULL_STAKE_TAO)
 
 Only money that leaves the miner counts. Relay fees paid by a miner are left out because they go to
@@ -36,6 +37,14 @@ TRAFFIC_FEES = """SELECT m.hotkey, sum((f.arguments->>'amount')::numeric) AS amo
       AND b.number <= $4 AND b.block_time > $5::timestamptz - interval '24 hours'
     GROUP BY m.hotkey"""
 
+# Deposits of every EVM address linked to the hotkey count, so a miner may link as many as it likes (1:N).
+SUPPLY_VOLUME = """SELECT m.hotkey, sum(e.amount_wei) AS amount
+    FROM volume_events e
+    JOIN miner_addresses m ON m.chain_id=e.chain_id AND m.evm_address=e.participant
+    WHERE e.chain_id=$1 AND e.is_deposit
+      AND e.block_time <= $2::timestamptz AND e.block_time > $2::timestamptz - interval '24 hours'
+    GROUP BY m.hotkey"""
+
 RELAY_GAS = """SELECT j.hotkey, sum(t.gas_cost_wei) AS amount,
         CASE WHEN s.evidence IS NULL AND s.uid IS NOT NULL THEN s.alpha_rao ELSE 0 END AS alpha_rao
     FROM relay_jobs j
@@ -53,11 +62,14 @@ RELAY_GAS = """SELECT j.hotkey, sum(t.gas_cost_wei) AS amount,
 async def reward_scores(db, cfg, pools, manager, alpha_price_wei, block, block_time) -> dict[str, dict]:
     """Return amounts per hotkey for the 24 hours that end at a block. Operators are valued at their current stake."""
     rows = defaultdict(lambda: dict.fromkeys(
-        ("traffic_fees_wei", "traffic_gas_wei", "traffic_reward_wei", "relay_gas_wei", "relay_reward_wei"), 0))
+        ("traffic_fees_wei", "traffic_gas_wei", "traffic_reward_wei", "supply_volume_wei", "supply_reward_wei",
+         "relay_gas_wei", "relay_reward_wei"), 0))
     for row in await db.fetch(TRAFFIC_GAS, cfg.chain_id, pools, block, block_time):
         rows[row["hotkey"]]["traffic_gas_wei"] = int(row["amount"] or 0)
     for row in await db.fetch(TRAFFIC_FEES, cfg.chain_id, pools, manager, block, block_time):
         rows[row["hotkey"]]["traffic_fees_wei"] = int(row["amount"] or 0)
+    for row in await db.fetch(SUPPLY_VOLUME, cfg.chain_id, block_time):
+        rows[row["hotkey"]]["supply_volume_wei"] = int(row["amount"] or 0)
     full_stake = int(cfg.relay_full_stake_tao * 10**18)
     for row in await db.fetch(RELAY_GAS, cfg.chain_id, manager, block, block_time):
         gas = int(row["amount"] or 0)
@@ -67,7 +79,8 @@ async def reward_scores(db, cfg, pools, manager, alpha_price_wei, block, block_t
     for row in rows.values():
         row["traffic_reward_wei"] = (
             (row["traffic_fees_wei"] + row["traffic_gas_wei"]) * cfg.traffic_reward_percent // 100)
-        row["owed_wei"] = row["traffic_reward_wei"] + row["relay_reward_wei"]
+        row["supply_reward_wei"] = row["supply_volume_wei"] * cfg.supply_reward_bps // 10_000
+        row["owed_wei"] = row["traffic_reward_wei"] + row["supply_reward_wei"] + row["relay_reward_wei"]
     return dict(rows)
 
 
