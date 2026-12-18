@@ -13,7 +13,7 @@ from scalecodec.utils.ss58 import ss58_encode
 
 from .abi import calldata
 from .config import hotkey_public_key
-from .miners import forget_hotkeys, registered_hotkeys
+from .miners import forget_hotkeys, registered_uids
 
 logger = logging.getLogger(__name__)
 BATCH = 500
@@ -234,11 +234,21 @@ class StateReader:
 
         metagraph_at = await connection.fetchval(
             "SELECT block_number FROM chain_state WHERE chain_id=$1 AND name='metagraph'", self.chain_id)
-        read_metagraph = metagraph_at is None or block - metagraph_at >= self.metagraph_blocks
-        if read_metagraph:
-            uid_count = calls.add(METAGRAPH, "getUidCount(uint16)(uint16)", self.netuid)
+        uid_count = calls.add(METAGRAPH, "getUidCount(uint16)(uint16)", self.netuid)
+        # Linked hotkeys are checked every time, so that a registration shows without waiting for the next full read.
+        linked = {
+            row["hotkey"]: calls.add(NEURON, "getUid(uint16,bytes32)(bool,uint16)", self.netuid,
+                                     hotkey_public_key(row["hotkey"]), optional=True)
+            for row in await connection.fetch(
+                "SELECT DISTINCT hotkey FROM miner_addresses WHERE chain_id=$1", self.chain_id)
+        }
 
         result = await calls.send(self.request, eth, block)
+        stored = await registered_uids(connection, self.chain_id)
+        moved = any(
+            result[key] is not None and stored.get(hotkey) != (result[key][1] if result[key][0] else None)
+            for hotkey, key in linked.items())
+        read_metagraph = metagraph_at is None or block - metagraph_at >= self.metagraph_blocks or moved
 
         def take(group):
             return {name: result[key] for name, key in group.items()}
@@ -283,7 +293,7 @@ class StateReader:
         async with connection.transaction():
             if read_metagraph:
                 current = {n["hotkey"] for n in states["metagraph"]["neurons"]}
-                gone = await registered_hotkeys(connection, self.chain_id) - current
+                gone = set(stored) - current
                 # Only hotkeys that were registered until now. One may link a wallet before it registers.
                 if current and gone:
                     await forget_hotkeys(connection, self.chain_id, list(gone))

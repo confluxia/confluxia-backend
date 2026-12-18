@@ -20,7 +20,7 @@ The worker uses the local Bittensor node through `http://nginx/rpc`. Both Ethere
 
 ## Contract and subnet state
 
-When the indexer reaches the chain tip it reads the pools, relayer manager, staked operators and subnet prices at that finalized block, in one batched request per block, and stores them. The metagraph and subnet hyperparameters refresh every METAGRAPH_BLOCKS blocks. The API answers from PostgreSQL, so its traffic does not reach the node. The one exception is `POST /v1/relay/proof`, which simulates the withdrawal to check its proof.
+When the indexer reaches the chain tip it reads the pools, relayer manager, staked operators and subnet prices at that finalized block, in one batched request per block, and stores them. The metagraph and subnet hyperparameters refresh every METAGRAPH_BLOCKS blocks, and at once when a linked hotkey registers, leaves or changes UID. The API answers from PostgreSQL, so its traffic does not reach the node. The one exception is `POST /v1/relay/proof`, which simulates the withdrawal to check its proof.
 
 Each response gives the `block_number` and `block_time` it describes. Relay endpoints return 503 if that state is over 120 seconds old. Operators are found through Staked events. An operator whose capacity cannot be read counts as having none.
 

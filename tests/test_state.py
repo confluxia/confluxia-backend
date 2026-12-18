@@ -242,6 +242,28 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post("/v1/miner/evm/status", json={
                 "challenge_id": forged["challenge_id"], "evm_signature": "0x" + bytes(wrong.signature).hex()}).status_code, 401)
 
+    async def test_registration_shows_before_the_next_full_read(self):
+        registered = False
+
+        def uid_of(data):
+            new = data.endswith(hotkey_public_key(self.validator.hotkey).hex())
+            return (registered, 1 if registered else 0) if new else (True, 0)
+
+        answers = {**self.answers, "getUidCount(uint16)(uint16)": lambda data: 2 if registered else 1,
+                   "getUid(uint16,bytes32)(bool,uint16)": uid_of}
+        await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, "0x" + "0c" * 20, self.validator.hotkey)
+
+        async def stored():
+            row = await self.db.fetchrow("SELECT block_number, data FROM chain_state WHERE name='metagraph'")
+            return row["block_number"], len(json.loads(row["data"])["neurons"])
+
+        await self.refresh(Node(answers), 2)
+        await self.refresh(Node(answers), 3)
+        self.assertEqual(await stored(), (2, 1))
+        registered = True
+        await self.refresh(Node(answers), 4)
+        self.assertEqual(await stored(), (4, 2))
+
     async def test_deregistered_hotkey_is_forgotten(self):
         waiting = Signer()  # Linked before it ever registered.
         await self.db.execute("INSERT INTO miner_addresses VALUES ($1, $2, $3)", CHAIN, waiting.wallet.address.lower(), waiting.hotkey)

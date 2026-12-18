@@ -4,10 +4,10 @@ import json
 import asyncpg
 
 
-async def registered_hotkeys(db: asyncpg.Connection, chain_id: int) -> set[str]:
-    """Hotkeys in the stored metagraph. Empty while there is none, which must not count as everyone having left."""
+async def registered_uids(db: asyncpg.Connection, chain_id: int) -> dict[str, int]:
+    """Hotkeys and UIDs of the stored metagraph. Empty while there is none, which must not count as everyone having left."""
     data = await db.fetchval("SELECT data FROM chain_state WHERE chain_id=$1 AND name='metagraph'", chain_id)
-    return {n["hotkey"] for n in json.loads(data)["neurons"]} if data else set()
+    return {n["hotkey"]: n["uid"] for n in json.loads(data)["neurons"]} if data else {}
 
 
 async def forget_hotkeys(db: asyncpg.Connection, chain_id: int, hotkeys: list[str]) -> None:
