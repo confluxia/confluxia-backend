@@ -17,6 +17,8 @@ from fastapi.testclient import TestClient
 from test_backend import Signer
 
 from confluxia import state
+from confluxia import scoring
+from confluxia.scoring import score
 from confluxia.api import create_app
 from confluxia.config import IndexerSettings, Settings, hotkey_public_key, load_contracts
 from confluxia.db import initialize_schema
@@ -147,12 +149,12 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_api_serves_indexed_state_without_rpc(self):
         node = Node(self.answers)
-        with self.client() as client:
+        with patch("confluxia.relay.open_rpc", side_effect=AssertionError("API used the node")), self.client() as client:
             self.assertEqual(client.get("/v1/pools").status_code, 503)
             self.assertFalse(client.get("/v1/status").json()["synced"])
         await self.refresh(node)
         self.assertEqual(node.requests, 2)
-        with patch("confluxia.relay.open_rpc", side_effect=AssertionError("API used the node")), self.client() as client:
+        with self.client() as client:
             status = client.get("/v1/status").json()
             self.assertTrue(status["synced"])
             self.assertEqual([c["name"] for c in status["contracts"]], ["ConfluxiaRelayerManager", "TAOConfluxia_1"])
@@ -316,6 +318,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
 
         async def scores(alpha_rao, **options):
             await self.db.execute("DELETE FROM epoch_weights")
+            await self.db.execute("DELETE FROM epoch_inputs")
             node = Node({**self.answers, "alpha(address)(uint256)": alpha_rao}, owner=hotkey_public_key(self.validator.hotkey))
             await self.refresh(node, 30)
             with self.client(validator_hotkeys={self.validator.hotkey}, **options) as client:
@@ -368,31 +371,45 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await weights(Node(self.answers, owner=None))).status_code, 503)
         # The epoch's block must be indexed, or every miner would look idle.
         self.assertEqual((await weights(Node(self.answers, owner=owner))).status_code, 503)
+        # Another user's fee. Miners share all fees of the epoch.
+        await self.pay(12, ADMIN, 0, ProtocolFeeAccrued={"source": POOL, "amount": str(3 * 10**15)})
         await self.pay(20, ADMIN, 0)
         first = (await weights(Node(self.answers, owner=owner))).json()
         # One alpha per block at 0.001 TAO, over the epoch's 15 blocks. Miners get half, which is 0.0075 TAO,
-        # and this one is owed its gas of 0.0015 TAO at 100%.
+        # and the only scoring miner gets the 0.003 TAO of fees.
         self.assertEqual((first["epoch_blocks"], first["window"]), (15, "epoch"))
         self.assertEqual(first["epoch_number"], 1)
         self.assertAlmostEqual(int(first["miner_emission_epoch_wei"]) / 10**18, 0.0075)
         found = {row["hotkey"]: row["weight"] for row in first["weights"]}
         self.assertEqual(found.keys(), {self.miner.hotkey, self.validator.hotkey})
-        self.assertAlmostEqual(found[self.miner.hotkey], 0.2)
-        self.assertAlmostEqual(found[self.validator.hotkey], 0.8)
+        self.assertAlmostEqual(found[self.miner.hotkey], 0.4)
+        self.assertAlmostEqual(found[self.validator.hotkey], 0.6)
+        # Anyone can read the inputs and reach the same scores, without signing in.
+        with self.client(validator_hotkeys={self.validator.hotkey}) as client:
+            inputs = client.get("/v1/rewards/epoch").json()
+            self.assertEqual(client.get("/v1/rewards/epoch?epoch_block=1").status_code, 404)
+        self.assertEqual({k: str(v["owed_wei"]) for k, v in score(inputs).items()},
+                         {row["hotkey"]: row["owed_wei"] for row in first["scores"]})
+        copy = Path(__file__).parents[2] / "validator" / "confluxia_validator" / "scoring.py"
+        if copy.is_file():
+            self.assertEqual(copy.read_text(), Path(scoring.__file__).read_text())
         # A finished epoch never changes, even if prices do. The next one is calculated again.
         cheap = {**self.answers, "getAlphaPrice(uint16)(uint256)": 10**14}
         self.assertEqual((await weights(Node(cheap, owner=owner), 31)).json(), first)
         await self.pay(35, self.operator, 15 * 10**14, Deposit={"leafIndex": "8"})
+        await self.pay(36, ADMIN, 0, ProtocolFeeAccrued={"source": POOL, "amount": str(10**18)})
         await self.pay(40, ADMIN, 0)
         later = (await weights(Node(cheap, epoch=40, owner=owner), 41)).json()
         self.assertEqual([(r["hotkey"], r["weight"]) for r in later["weights"]], [(self.miner.hotkey, 1)])
 
     def test_allocation(self):
         registered = {"owner", "a", "b"}
-        self.assertEqual(allocate({"a": 20, "b": 5, "gone": 70}, registered, "owner", 100), {"a": 0.2, "b": 0.05, "owner": 0.75})
-        self.assertEqual(allocate({}, registered, "owner", 100), {"owner": 1})
-        self.assertEqual(allocate({"a": 300, "b": 100}, registered, "owner", 100), {"a": 0.75, "b": 0.25})
-        self.assertEqual(allocate({"owner": 10}, registered, "owner", 100), {"owner": 1})
+        self.assertEqual(allocate({"a": 20, "b": 5, "gone": 70}, registered, "owner", 100, 50), {"a": 0.4, "b": 0.1, "owner": 0.5})
+        self.assertEqual(allocate({}, registered, "owner", 100, 50), {"owner": 1})
+        self.assertEqual(allocate({"a": 3, "b": 1}, registered, "owner", 100, 0), {"owner": 1})
+        # Fees above the emission are capped at it.
+        self.assertEqual(allocate({"a": 3, "b": 1}, registered, "owner", 100, 500), {"a": 0.75, "b": 0.25})
+        self.assertEqual(allocate({"owner": 10}, registered, "owner", 100, 40), {"owner": 1})
 
     async def test_validator_permit_access(self):
         await self.refresh(Node(self.answers))

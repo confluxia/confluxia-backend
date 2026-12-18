@@ -67,6 +67,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await put('pools', {pool: dict(manager=manager, denomination_wei=str(10**18))})
         await put('metagraph', dict(neurons=[dict(uid=3, hotkey=miner.hotkey, validator_permit=False)]))
         await stake(10**18)
+        await db.execute("INSERT INTO relay_settings(chain_id,updated_by,mode) VALUES($1,'test','public')", chain)
         with (TestClient(create_app(cfg)) as client, patch('confluxia.relay.open_rpc',rpc),
               patch('confluxia.relay.head',return_value=1)):
             def post(path, **args):
@@ -96,7 +97,10 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             n = '0x'+'ab'*32
             self.assertEqual(post('proof',token=q['token'],nullifier=n,root=n,proof='0x'+'00'*256).status_code,200)
             j = await db.fetchrow('SELECT * FROM relay_jobs')
-            self.assertEqual(post('poll',**miner.proof(client,'relay_poll',True)).json()['id'],str(j['id']))
+            polled = post('poll',**miner.proof(client,'relay_poll',True)).json()
+            # Plain digits, not the database's 5.00E+14: the relayer reads the fee as an integer.
+            self.assertEqual((polled['id'], polled['fee']), (str(j['id']), q['fee']))
+            self.assertIn('|' + q['fee'] + '|', message(j, recipient, chain))
             sig = wallet.sign_message(encode_defunct(text=message(j,recipient,chain)))
             body = dict(id=str(j['id']),recipient=recipient,signature='0x'+bytes(sig.signature).hex())
             self.assertEqual(post('accept',**body).json()['calldata'],'0x'+j['calldata'].hex())
@@ -194,6 +198,65 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get('/v1/validators').json()['configured'], [validator.hotkey])
             self.assertEqual(change(owner, False).json()['added'], [])
             self.assertFalse(late_may_fetch())
+            # Private mode: an admin names our relayer, and every quote goes to it. Miners get none.
+            ours = Signer()
+            our_address = ours.wallet.address.lower()
+            def set_mode(who, mode, relayer=None, sent=None):
+                challenge = client.post('/v1/admin/relaying/mode/challenge', json=dict(
+                    evm_address=who.wallet.address, mode=mode, private_relayer=relayer))
+                if challenge.status_code != 200:
+                    return challenge
+                sig = who.wallet.sign_message(encode_defunct(text=challenge.json()['message']))
+                return client.post('/v1/admin/relaying/mode', json=dict(
+                    challenge_id=challenge.json()['challenge_id'], mode=mode, private_relayer=sent or relayer,
+                    evm_signature='0x'+bytes(sig.signature).hex()))
+            def private_poll(who):
+                challenge = post('private/challenge', evm_address=who.wallet.address)
+                if challenge.status_code != 200:
+                    return challenge
+                sig = who.wallet.sign_message(encode_defunct(text=challenge.json()['message']))
+                return post('private/poll', challenge_id=challenge.json()['challenge_id'],
+                            evm_signature='0x'+bytes(sig.signature).hex())
+            self.assertEqual(set_mode(miner, 'private', our_address).status_code, 403)
+            self.assertEqual(set_mode(owner, 'private').status_code, 422)
+            self.assertEqual(set_mode(owner, 'private', our_address, sent=op).status_code, 401)
+            self.assertEqual(private_poll(ours).status_code, 403)
+            self.assertEqual(set_mode(owner, 'private', our_address).json(),
+                             dict(mode='private', private_relayer=our_address))
+            self.assertEqual(post('poll', **miner.proof(client, 'relay_poll', True)).status_code, 403)
+            self.assertEqual(private_poll(miner).status_code, 403)
+            self.assertEqual(post('quote', pool=pool, recipient=recipient).status_code, 503)  # Ours is offline.
+            self.assertIsNone(private_poll(ours).json())
+            self.assertTrue(client.get('/v1/relay').json()['private_online'])
+            quoted = post('quote', pool=pool, recipient=recipient).json()
+            self.assertEqual(quoted['operator'], our_address)
+            n2 = '0x'+'cd'*32
+            self.assertEqual(post('proof', token=quoted['token'], nullifier=n2, root=n2, proof='0x'+'00'*256).status_code, 200)
+            job = await db.fetchrow("SELECT * FROM relay_jobs WHERE operator=$1", our_address)
+            self.assertEqual(private_poll(ours).json()['id'], str(job['id']))
+            sig = ours.wallet.sign_message(encode_defunct(text=message(job, recipient, chain)))
+            accepted = post('accept', id=str(job['id']), recipient=recipient, signature='0x'+bytes(sig.signature).hex())
+            self.assertEqual(accepted.json()['calldata'], '0x'+job['calldata'].hex())
+            # Switching relaying off is about miners' relayers. Private withdrawals go on.
+            self.assertEqual(admin('disable', owner).json(), dict(relaying_enabled=False))
+            self.assertTrue(client.get('/v1/relay').json()['enabled'])
+            self.assertIsNone(private_poll(ours).json())
+            self.assertEqual(post('quote', pool=pool, recipient=recipient).status_code, 200)
+            self.assertEqual(set_mode(owner, 'public').json()['mode'], 'public')
+            self.assertFalse(client.get('/v1/relay').json()['enabled'])
+            self.assertEqual(post('quote', pool=pool, recipient=recipient).status_code, 503)
+            self.assertEqual(admin('enable', owner).json(), dict(relaying_enabled=True))
+            self.assertEqual(private_poll(ours).status_code, 403)
+            # Public mode: the chance to be picked follows the stake.
+            big = '0x'+'0b'*20
+            await db.execute("INSERT INTO relay_operators(manager,operator,hotkey) VALUES($1,$2,$3)", manager, big, miner.hotkey)
+            await db.execute("""INSERT INTO operator_state VALUES($1,$2,1,99,1,$3,0,NULL,0,3)""", chain, big, 10**24)
+            await stake(10**24)
+            await db.execute("UPDATE relay_operators SET seen=now()+interval '1 hour', paused=false")
+            await db.execute("UPDATE operator_state SET alpha_rao=99 WHERE operator=$1", big)
+            picked = [post('quote', pool=pool, recipient=recipient).json()['operator'] for _ in range(60)]
+            self.assertGreater(picked.count(big), 45)
+            self.assertNotIn(our_address, picked)
             # A hotkey cannot act as admin, even a configured validator.
             self.assertEqual(client.post('/v1/auth/challenge', json=dict(
                 hotkey=validator.hotkey, purpose='admin_disable_relaying')).status_code, 422)

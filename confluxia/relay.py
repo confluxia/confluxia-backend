@@ -4,6 +4,7 @@ import secrets
 import time
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -17,7 +18,7 @@ from web3.exceptions import ContractLogicError
 
 from .abi import calldata
 from .auth import (AdminPurpose, SignedAttachment, SignedChallenge, consume_admin_challenge, consume_challenge,
-                   issue_admin_challenge)
+                   consume_evm_challenge, issue_admin_challenge, issue_evm_challenge)
 from .config import EvmAddress, hotkey_public_key, load_contracts
 from .indexer import open_rpc
 from .views import load_state
@@ -60,7 +61,7 @@ def ticket(token):
 
 def message(job, recipient, chain_id):
     return '|'.join(('Confluxia relay v1', str(chain_id), job['manager'], str(job['id']), job['pool'],
-                     job['nullifier'], recipient.lower(), job['operator'], str(job['fee']),
+                     job['nullifier'], recipient.lower(), job['operator'], str(int(job['fee'])),
                      str(int(job['deadline'].timestamp())), job['digest'].hex()))
 
 
@@ -105,6 +106,12 @@ async def relaying_open(db, chain_id):
     return await db.fetchval('SELECT enabled FROM relay_settings WHERE chain_id=$1', chain_id) is not False
 
 
+async def relay_mode(db, chain_id):
+    """('private', our relayer's address or None) or ('public', ...). Private until an admin says otherwise."""
+    row = await db.fetchrow('SELECT mode, private_relayer FROM relay_settings WHERE chain_id=$1', chain_id)
+    return (row['mode'], row['private_relayer']) if row else ('private', None)
+
+
 async def relayer_enabled(db, chain_id, hotkey):
     return await relaying_open(db, chain_id) and bool(await db.fetchval(
         'SELECT relayer_enabled FROM miner_settings WHERE chain_id=$1 AND hotkey=$2', chain_id, hotkey))
@@ -129,6 +136,20 @@ def register(app, connection, settings):
         model_config = ConfigDict(extra='forbid')
         challenge_id: UUID
         evm_signature: str = Field(pattern=r'^0x[a-fA-F0-9]{130}$')
+
+    class ModeChallenge(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        evm_address: EvmAddress
+        mode: Literal['private', 'public']
+        private_relayer: EvmAddress | None = None
+
+    class ModeSigned(AdminSigned):
+        mode: Literal['private', 'public']
+        private_relayer: EvmAddress | None = None
+
+    class PrivateChallenge(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        evm_address: EvmAddress
 
     class PercentChallenge(BaseModel):
         model_config = ConfigDict(extra='forbid')
@@ -234,8 +255,34 @@ def register(app, connection, settings):
     @app.get('/v1/relay')
     async def info(db=Depends(connection), cfg=Depends(settings)):
         open_ = await relaying_open(db, cfg.chain_id)
-        return dict(enabled=bool(cfg.relay_manager) and open_, configured=bool(cfg.relay_manager), open=open_,
-                    netuid=cfg.netuid, fee_bps=BPS)
+        mode, ours = await relay_mode(db, cfg.chain_id)
+        online = mode == 'private' and bool(await db.fetchval(
+            """SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2 AND NOT paused
+               AND seen>now()-interval '30 seconds'""", (cfg.relay_manager or '').lower(), ours))
+        # The on/off switch is for the miners' relayers. Private relaying works while an address is set.
+        enabled_ = bool(cfg.relay_manager) and (bool(ours) if mode == 'private' else open_)
+        return dict(enabled=enabled_, configured=bool(cfg.relay_manager), open=open_,
+                    netuid=cfg.netuid, fee_bps=BPS, mode=mode, private_relayer=ours, private_online=online)
+
+    def mode_purpose(body):
+        return f"admin_relay_mode_{body.mode}_{(body.private_relayer or '-').lower()}"
+
+    @app.post('/v1/admin/relaying/mode/challenge')
+    async def mode_challenge(body: ModeChallenge, db=Depends(connection), cfg=Depends(settings)):
+        check(body.mode == 'public' or body.private_relayer, 'Private mode needs a relayer address', 422)
+        return await issue_admin_challenge(db, cfg, mode_purpose(body), body.evm_address)
+
+    @app.post('/v1/admin/relaying/mode')
+    async def set_mode(body: ModeSigned, db=Depends(connection), cfg=Depends(settings)):
+        """Relayer manager admins only. Switches between our own relayer and the miners' relayers."""
+        address = body.private_relayer and body.private_relayer.lower()
+        async with db.transaction():
+            admin = await consume_admin_challenge(db, cfg, mode_purpose(body), body.challenge_id, body.evm_signature)
+            await db.execute("""INSERT INTO relay_settings(chain_id,mode,private_relayer,updated_by) VALUES($1,$2,$3,$4)
+                ON CONFLICT(chain_id) DO UPDATE SET mode=$2,private_relayer=coalesce($3,relay_settings.private_relayer),
+                updated_by=$4,updated_at=now()""", cfg.chain_id, body.mode, address, admin)
+        mode, ours = await relay_mode(db, cfg.chain_id)
+        return dict(mode=mode, private_relayer=ours)
 
     @app.get('/v1/relay/totals')
     async def totals(db=Depends(connection), cfg=Depends(enabled)):
@@ -263,34 +310,62 @@ def register(app, connection, settings):
         """Stop new assignments to the signing miner. Jobs already accepted may still settle."""
         return await switch(body, cfg, db, 'disable_relayer', False)
 
+    async def next_job(db, manager, op):
+        job = await db.fetchrow("""SELECT * FROM relay_jobs WHERE manager=$1 AND operator=$2
+            AND state='ready' AND deadline>clock_timestamp()+interval '15 seconds'
+            ORDER BY created LIMIT 1""", manager, op)
+        if not job:
+            return None
+        return dict(id=str(job['id']), pool=job['pool'], recipient=job['recipient'],
+                    nullifier=job['nullifier'], digest=job['digest'].hex(), fee=str(int(job['fee'])),
+                    deadline=int(job['deadline'].timestamp()), manager=manager)
+
+    @app.post('/v1/relay/private/challenge')
+    async def private_challenge(body: PrivateChallenge, db=Depends(connection), cfg=Depends(enabled)):
+        mode, ours = await relay_mode(db, cfg.chain_id)
+        check(mode == 'private' and body.evm_address.lower() == ours, 'Not the private relayer', 403)
+        return await issue_evm_challenge(db, cfg, 'relay_private_poll', body.evm_address)
+
+    @app.post('/v1/relay/private/poll')
+    async def private_poll(body: AdminSigned, db=Depends(connection), cfg=Depends(enabled)):
+        """Our own relayer's next job. It signs with its EVM key alone: no miner, stake or opt-in."""
+        op = await consume_evm_challenge(db, cfg, 'relay_private_poll', body.challenge_id, body.evm_signature)
+        mode, ours = await relay_mode(db, cfg.chain_id)
+        check(mode == 'private' and op == ours, 'Not the private relayer', 403)
+        await current_manager(db, cfg)
+        manager = cfg.relay_manager.lower()
+        async with db.transaction():
+            row = await db.fetchrow("""INSERT INTO relay_operators(manager,operator,hotkey) VALUES($1,$2,'-')
+                ON CONFLICT(manager,operator) DO UPDATE SET seen=now() RETURNING *""", manager, op)
+            check(not row['paused'], 'Paused', 403)
+            return await next_job(db, manager, op)
+
     @app.post('/v1/relay/poll')
     async def poll(body: SignedAttachment, db=Depends(connection), cfg=Depends(enabled)):
+        """A miner relayer's next job, in public mode."""
         auth = await consume_challenge(db, cfg, 'relay_poll', body)
         op, key, manager = auth['evm_address'], auth['hotkey'], cfg.relay_manager.lower()
         check(await db.fetchval('SELECT 1 FROM miner_addresses WHERE chain_id=$3 AND evm_address=$1 AND hotkey=$2',
                                 op, key, cfg.chain_id), 'Link operator first', 403)
+        check((await relay_mode(db, cfg.chain_id))[0] == 'public', 'Relaying is private', 403)
         check(await relayer_enabled(db, cfg.chain_id, key), 'Relaying is disabled for this miner', 403)
         await current_manager(db, cfg)
         async with db.transaction():
+            # A row that the private relayer made has no hotkey yet.
             row = await db.fetchrow("""INSERT INTO relay_operators(manager,operator,hotkey)
-                VALUES($1,$2,$3) ON CONFLICT(manager,operator) DO UPDATE SET seen=now()
+                VALUES($1,$2,$3) ON CONFLICT(manager,operator) DO UPDATE SET seen=now(),
+                hotkey=CASE WHEN relay_operators.hotkey='-' THEN $3 ELSE relay_operators.hotkey END
                 RETURNING *""", manager, op, key)
             check(not row['paused'] and row['hotkey'] == key, 'Paused', 403)
             check(await available(db, cfg.chain_id, manager, op) >= 0, 'Registration or stake required')
-            job = await db.fetchrow("""SELECT * FROM relay_jobs WHERE manager=$1 AND operator=$2
-                AND state='ready' AND deadline>clock_timestamp()+interval '15 seconds'
-                ORDER BY created LIMIT 1""", manager, op)
-            if not job:
-                return None
-            return dict(id=str(job['id']), pool=job['pool'], recipient=job['recipient'],
-                        nullifier=job['nullifier'], digest=job['digest'].hex(), fee=str(job['fee']),
-                        deadline=int(job['deadline'].timestamp()), manager=manager)
+            return await next_job(db, manager, op)
 
     @app.post('/v1/relay/quote')
     async def quote(body: Quote, db=Depends(connection), cfg=Depends(enabled)):
         pool, recipient, manager = body.pool.lower(), body.recipient.lower(), cfg.relay_manager.lower()
         check(pool in pools(cfg.contracts_file) and int(recipient, 16), 'Invalid pool or recipient', 422)
-        check(await relaying_open(db, cfg.chain_id), 'Relaying is switched off', 503)
+        if (await relay_mode(db, cfg.chain_id))[0] == 'public':
+            check(await relaying_open(db, cfg.chain_id), 'Relaying is switched off', 503)
         await current_manager(db, cfg)
         state = (await load_state(db, cfg.chain_id, 'pools', fresh=True)).get(pool)
         check(state and state['manager'] == manager, 'Pool uses another manager', 503)
@@ -298,11 +373,27 @@ def register(app, connection, settings):
             amount = int(state['denomination_wei'])
             check(amount > 0, 'Invalid pool denomination', 503)
             fee = amount * BPS // 10000
+            async def reserve(op, key):
+                token = secrets.token_hex(32)
+                await db.execute("""INSERT INTO relay_jobs
+                    (id,ticket,manager,operator,hotkey,pool,recipient,amount,fee)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+                    uuid4(), ticket(token), manager, op, key, pool, recipient, amount, fee)
+                return dict(token=token, operator=op, fee=str(fee))
+
+            mode, ours = await relay_mode(db, cfg.chain_id)
+            if mode == 'private':
+                check(ours != recipient and await db.fetchval(
+                    """SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2 AND NOT paused
+                       AND seen>now()-interval '30 seconds'""", manager, ours), 'The relayer is offline', 503)
+                return await reserve(ours, '-')
+            # A random order in which a relayer comes first with a chance in proportion to its staked alpha.
             candidates = await db.fetch("""SELECT o.* FROM relay_operators o
                 JOIN miner_settings g ON g.chain_id=$3 AND g.hotkey=o.hotkey AND g.relayer_enabled
+                JOIN operator_state s ON s.chain_id=$3 AND s.operator=o.operator AND s.alpha_rao>0
                 WHERE o.manager=$1 AND NOT o.paused
-                AND o.seen>now()-interval '30 seconds' AND o.operator<>$2 ORDER BY random() LIMIT 8""",
-                                        manager, recipient, cfg.chain_id)
+                AND o.seen>now()-interval '30 seconds' AND o.operator<>$2
+                ORDER BY -ln(1-random())/s.alpha_rao::float8 LIMIT 8""", manager, recipient, cfg.chain_id)
             for miner in candidates:
                 op, key = miner['operator'], miner['hotkey']
                 if not await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
@@ -310,12 +401,7 @@ def register(app, connection, settings):
                     continue
                 if await available(db, cfg.chain_id, manager, op) < amount:
                     continue
-                token = secrets.token_hex(32)
-                await db.execute("""INSERT INTO relay_jobs
-                    (id,ticket,manager,operator,hotkey,pool,recipient,amount,fee)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
-                    uuid4(), ticket(token), manager, op, key, pool, recipient, amount, fee)
-                return dict(token=token, operator=op, fee=str(fee))
+                return await reserve(op, key)
             raise HTTPException(503, 'No miner with available collateral')
 
     @app.post('/v1/relay/proof')
@@ -363,8 +449,13 @@ def register(app, connection, settings):
             await current_manager(db, cfg)
             check(await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
                 AND NOT paused FOR UPDATE""", manager, op))
-            check(await available(db, cfg.chain_id, manager, op) >= 0)
-            check(await relayer_enabled(db, cfg.chain_id, j['hotkey']), 'Relaying is disabled for this miner', 403)
+            mode, ours = await relay_mode(db, cfg.chain_id)
+            if j['hotkey'] == '-':
+                check(mode == 'private' and op == ours, 'No longer the private relayer', 403)
+            else:
+                check(mode == 'public', 'Relaying is private', 403)
+                check(await available(db, cfg.chain_id, manager, op) >= 0)
+                check(await relayer_enabled(db, cfg.chain_id, j['hotkey']), 'Relaying is disabled for this miner', 403)
             check(await db.fetchval("""UPDATE relay_jobs SET state='accepted',acceptance=$2
                 WHERE id=$1 AND deadline>clock_timestamp()+interval '10 seconds' RETURNING true""",
                 body.id, body.signature))

@@ -60,6 +60,8 @@ Each item identifies its source as ethereum or native. For native calls tx_hash 
 | `POST /v1/admin/rewards/challenge`, then `POST /v1/admin/rewards/percent` | EVM signature of a relayer manager admin | Sets the gas reward percentage from 100 to 200. The challenge names the value, so the signature fixes it. `GET /v1/rewards` is public and returns the current value |
 | `GET /v1/validators`, `POST /v1/admin/validators/challenge`, then `POST /v1/admin/validators/change` | Listing is public. Changes need an EVM signature of a relayer manager admin | Adds or removes a validator hotkey with no restart. The challenge names the action and the hotkey. Hotkeys in `VALIDATOR_HOTKEYS` still apply, and only an environment change removes them |
 | `POST /v1/admin/relaying/challenge`, then `POST /v1/admin/relaying/enable` or `/disable` | EVM `personal_sign` signature (`evm_signature`) of a relayer manager admin (`DEFAULT_ADMIN_ROLE`). Hotkeys cannot act as admin | Switches relaying on or off for all miners. Request a challenge with the admin's `evm_address` and `enabled`, sign `message`, and send `challenge_id` and the signature. Disabled means no quotes, polls or acceptances; settled jobs are unaffected |
+| `POST /v1/admin/relaying/mode/challenge`, then `POST /v1/admin/relaying/mode` | EVM signature of a relayer manager admin | `private` sends every withdrawal to the admin's `private_relayer` address. `public` assigns miners' relayers at random, weighted by staked alpha. The default is private |
+| `POST /v1/relay/private/challenge`, then `POST /v1/relay/private/poll` | EVM signature of the private relayer | Its next withdrawal job |
 | `POST /v1/miner/relayer/enable`, `POST /v1/miner/relayer/disable` | Miner hotkey signature (`enable_relayer`, `disable_relayer`) | Turns relaying on or off for every address linked to the hotkey. Returns `hotkey` and `relayer_enabled` |
 
 To authenticate, send `hotkey` and `purpose` to the challenge endpoint. Use `attach_address`, `list_addresses`, or `validator_weights`. Include `evm_address` for `attach_address`. Sign the returned `message` exactly as UTF-8 bytes with the miner's or validator's sr25519 hotkey using `wallet.hotkey.sign(message.encode("utf-8"))`. For an attachment, sign the same message with the EVM account's `personal_sign` method. The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can produce an EIP-191 ECDSA signature. [Bittensor signing documentation](https://guides.learnbittensor.org/keys/btwallet/keypair), [ERC-191 signed data standard](https://eips.ethereum.org/EIPS/eip-191).
@@ -78,6 +80,10 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 `POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. Each miner is owed, in TAO:
 
+**Payout:** the gas, fee and relaying amounts make up a miner's score. Miners share all protocol fees collected in the epoch, from every user, in proportion to their scores, capped at the miner emission. The owner takes the rest. Fees of an epoch with no scoring miner are not carried over.
+
+Each epoch's inputs are public at `GET /v1/rewards/epoch` (add `?epoch_block=` for an earlier one). They include every miner's linked EVM wallets, so **linking a wallet makes its tie to the hotkey public**. Anyone can recalculate with `confluxia-validator --check`. `confluxia/scoring.py` is identical to the validator's copy.
+
 - **Gas reward:** the gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at 100%.
 - **Fee reward:** `fee * rate / 100`. The fee is the protocol fee of the miner's own withdrawals, so bigger pools pay more. A relayer manager admin sets the rate from 100 to 200. It defaults to `FEE_REWARD_PERCENT` (150).
 - **Fees:** protocol fees are tracked (`traffic_fees_wei`) but earn nothing for now.
@@ -86,7 +92,7 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 A miner can link any number of EVM addresses (1:N). Each address belongs to one hotkey.
 
-Relaying is opt-in per hotkey: until the miner calls `POST /v1/miner/relayer/enable`, `relay/poll` and `relay/accept` answer 403 and `relay/quote` never picks its addresses. Disabling stops new assignments at once. Jobs already accepted can still settle and be rewarded. A relayer manager admin can also switch relaying off for all miners.
+Relaying is opt-in per hotkey: until the miner calls `POST /v1/miner/relayer/enable`, `relay/poll` and `relay/accept` answer 403 and `relay/quote` never picks its addresses. Disabling stops new assignments at once. Jobs already accepted can still settle and be rewarded. A relayer manager admin can also switch relaying off for all miners. These rules apply in public mode, where `relay/quote` picks among online relayers with enough free collateral, with a chance in proportion to their staked alpha. In private mode the on/off switch does not apply and every quote goes to the private relayer, miners get no jobs and no one earns relay rewards. See the [relayer](../relayer/README.md).
 
 The relaying percentage defaults to 120 and the full stake to 100 TAO. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
 
@@ -107,4 +113,4 @@ python -m unittest discover -s tests -v
 
 The optional period query parameter on `GET /v1/volume` selects 1h, 24h (default), 7d, 30d or all for the series field. Its 24 intervals cover the selected period within available indexed history. Each interval includes deposit and withdrawal amounts in wei and the number of distinct transactions with volume events.
 
-`GET /v1/leaderboard?limit=20` returns the top 1–100 active linked miners by gross volume over the previous 24 hours. Each public row contains only the full SS58 hotkey in hotkey and a decimal volume_wei string. The hotkey-to-wallet mapping requires a signed private query.
+`GET /v1/leaderboard?limit=20` returns the top 1–100 active linked miners by gross volume over the previous 24 hours. Each public row contains only the full SS58 hotkey in hotkey and a decimal volume_wei string. The hotkey-to-wallet mapping is public through `GET /v1/rewards/epoch`, so that rewards can be checked.

@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .activity import activity_page, hex_string
 from .auth import SignedChallenge, consume_challenge, consume_evm_challenge, issue_evm_challenge
 from .config import EvmAddress, load_contracts
-from .rewards import allocate, reward_scores, fee_percent
+from .rewards import allocate, collect_inputs, fee_percent, reward_scores
+from .scoring import fee_pot, payouts, score
 from .stats import miner_volume, snapshot
 
 # Bittensor produces a block every 12 seconds. Older state than this must not back a relay.
@@ -57,10 +58,10 @@ async def scores_at(db, cfg, market, block, start_block) -> dict[str, dict]:
         db, cfg, pool_addresses(cfg), manager["address"], int(market["alpha_price_wei"] or 0), block, start_block)
 
 
-async def epoch_weights(db, cfg) -> dict:
-    """Weights for the subnet's latest finished epoch.
+async def epoch_inputs(db, cfg) -> dict:
+    """The public inputs of the latest finished epoch's rewards.
 
-    They are calculated once and stored, so that every validator submits the same ones.
+    They are collected once and stored, so that everyone calculates from the same ones.
     """
     market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
     # .get covers state that an older indexer stored.
@@ -68,8 +69,8 @@ async def epoch_weights(db, cfg) -> dict:
         "last_epoch_block", "owner_hotkey", "miner_emission_epoch_wei", "epoch_blocks"))
     if not epoch or not owner or not length or not int(budget or 0):
         raise HTTPException(503, "The subnet's epoch, owner or miner emission is unavailable")
+    stored = "SELECT data FROM epoch_inputs WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3"
     key = cfg.chain_id, cfg.netuid, epoch
-    stored = "SELECT data FROM epoch_weights WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3"
     if (data := await db.fetchval(stored, *key)) is None:
         async with db.transaction(isolation="repeatable_read", readonly=True):
             block_time = await db.fetchval(
@@ -77,17 +78,44 @@ async def epoch_weights(db, cfg) -> dict:
             if block_time is None:
                 raise HTTPException(503, "The latest epoch is not indexed")
             graph = await load_state(db, cfg.chain_id, "metagraph")
-            registered = {n["hotkey"] for n in graph["neurons"]}
+            registered = sorted(n["hotkey"] for n in graph["neurons"])
             if owner not in registered:
                 raise HTTPException(503, "The subnet owner hotkey is not registered")
-            rows = await scores_at(db, cfg, market, epoch, epoch - length)
-        weights = allocate({k: row["owed_wei"] for k, row in rows.items()}, registered, owner, int(budget))
+            manager = await load_state(db, cfg.chain_id, "manager", fresh=True)
+            inputs = await collect_inputs(db, cfg, pool_addresses(cfg), manager["address"],
+                                          int(market["alpha_price_wei"] or 0), epoch, epoch - length)
         data = json.dumps({
-            "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "window": "epoch",
-            "epoch_blocks": length, "epoch_number": epoch // length, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
+            "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "epoch_blocks": length,
+            "epoch_number": epoch // length, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
+            "registered": registered, **inputs,
+        })
+        await db.execute("INSERT INTO epoch_inputs VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", *key, data)
+        data = await db.fetchval(stored, *key)
+    return json.loads(data)
+
+
+async def epoch_weights(db, cfg) -> dict:
+    """Weights for the subnet's latest finished epoch, calculated from its public inputs.
+
+    The leaderboard shows them, and validators that do not calculate their own submit them.
+    """
+    market = await load_state(db, cfg.chain_id, "subnet", fresh=True)
+    stored = "SELECT data FROM epoch_weights WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3"
+    key = cfg.chain_id, cfg.netuid, market.get("last_epoch_block")
+    if (data := await db.fetchval(stored, *key)) is None:
+        inputs = await epoch_inputs(db, cfg)
+        key = cfg.chain_id, cfg.netuid, inputs["epoch_block"]
+        rows = score(inputs)
+        budget = int(inputs["miner_emission_epoch_wei"])
+        weights = allocate({k: row["owed_wei"] for k, row in rows.items()}, set(inputs["registered"]),
+                           inputs["owner_hotkey"], budget, fee_pot(inputs))
+        data = json.dumps({
+            **{k: inputs[k] for k in ("chain_id", "netuid", "epoch_block", "epoch_blocks", "epoch_number",
+                                      "owner_hotkey", "miner_emission_epoch_wei")},
+            "window": "epoch", "protocol_fees_wei": str(fee_pot(inputs)),
             # Validators installed before epoch windows read this field. Only a log line uses it.
             "miner_emission_24h_wei": str(market.get("miner_emission_24h_wei") or 0),
-            "fee_reward_percent": await fee_percent(db, cfg), "relay_reward_percent": cfg.relay_reward_percent,
+            "fee_reward_percent": inputs["fee_percent"], "relay_reward_percent": inputs["relay_percent"],
             "relay_full_stake_tao": str(cfg.relay_full_stake_tao),
             "weights": [{"hotkey": hotkey, "weight": weight} for hotkey, weight in sorted(weights.items())],
             "scores": [{"hotkey": hotkey, **{k: str(v) for k, v in row.items()}} for hotkey, row in sorted(rows.items())],
@@ -110,7 +138,7 @@ async def relay_activity(db, cfg, manager) -> dict:
                           AND NOT r.paused AND r.seen > now() - interval '30 seconds'
                           AND EXISTS (SELECT FROM miner_settings g WHERE g.chain_id=$1 AND g.hotkey=r.hotkey
                                       AND g.relayer_enabled)
-                          AND coalesce((SELECT enabled FROM relay_settings WHERE chain_id=$1), true)) AS online
+                          AND coalesce((SELECT enabled AND mode='public' FROM relay_settings WHERE chain_id=$1), false)) AS online
            FROM operator_state s LEFT JOIN (
                SELECT l.arguments->>'relayer' AS relayer, (l.arguments->>'fee')::numeric AS fee,
                       b.block_time > now() - interval '24 hours' AS recent
@@ -315,9 +343,23 @@ def register(app, connection, settings):
         length = market.get("epoch_blocks")
         # Epochs are Tempo blocks apart, so the closing block divided by the length counts them.
         closed = length and since // length
-        owed = (await scores_at(db, cfg, market, market["block_number"], since)).get(hotkey)
+        manager_address = (await load_state(db, cfg.chain_id, "manager", fresh=True))["address"]
+        registered = {n["hotkey"] for n in graph["neurons"]}
+
+        async def reward(block, start):
+            """This miner's score in a window and its share of the fees collected in it."""
+            inputs = await collect_inputs(db, cfg, pool_addresses(cfg), manager_address,
+                                          int(market["alpha_price_wei"] or 0), block, start)
+            rows = score(inputs)
+            if hotkey not in rows:
+                return None, fee_pot(inputs)
+            paid = payouts({k: row["owed_wei"] for k, row in rows.items()}, registered,
+                           int(market.get("miner_emission_epoch_wei") or 0), fee_pot(inputs))
+            return {**rows[hotkey], "payout_wei": paid.get(hotkey, 0)}, fee_pot(inputs)
+
+        owed, fees = await reward(market["block_number"], since)
         # The epoch that finished last. Validators pay it with the weights of its closing block.
-        previous = length and (await scores_at(db, cfg, market, since, since - length)).get(hotkey)
+        previous, previous_fees = await reward(since, since - length) if length else (None, 0)
         traffic = await miner_volume(db, await snapshot(db, cfg.chain_id), hotkey)
         relayer_enabled = bool(await db.fetchval(
             "SELECT relayer_enabled FROM miner_settings WHERE chain_id=$1 AND hotkey=$2", cfg.chain_id, hotkey))
@@ -326,6 +368,7 @@ def register(app, connection, settings):
             "neuron": next((n for n in graph["neurons"] if n["hotkey"] == hotkey), None),
             "metagraph_block": graph["block_number"], "operators": operators, "earnings": dict(earnings),
             "reward_epoch": owed and {k: str(v) for k, v in owed.items()},
+            "epoch_fees_wei": str(fees), "last_epoch_fees_wei": str(previous_fees),
             "fee_reward_percent": await fee_percent(db, cfg),
             "epoch_since_block": since, "epoch_blocks": length,
             "epoch_number": closed and closed + 1, "last_epoch_number": closed,
@@ -333,6 +376,17 @@ def register(app, connection, settings):
             "traffic": traffic.model_dump(include={"windows", "addresses"}),
             "recent_jobs": [{**job, "tx": hex_string(job["tx"])} for job in jobs],
         }
+
+    @app.get("/v1/rewards/epoch")
+    async def rewards_epoch(db=Db, cfg=Config, epoch_block: int | None = None):
+        """What the latest finished epoch, or an earlier stored one, is calculated from. Public, so anyone can check it."""
+        if epoch_block is None:
+            return await epoch_inputs(db, cfg)
+        data = await db.fetchval("SELECT data FROM epoch_inputs WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3",
+                                 cfg.chain_id, cfg.netuid, epoch_block)
+        if data is None:
+            raise HTTPException(404, "No inputs are stored for that epoch block")
+        return json.loads(data)
 
     @app.post("/v1/miner/status")
     async def miner_status(body: SignedChallenge, db=Db, cfg=Config):
