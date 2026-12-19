@@ -67,12 +67,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    @app.get("/health", tags=["System"])
+    @app.get("/health", tags=["System"], summary='Health check', description='Answers `ok` when the API can reach its database.')
     async def health(connection: Annotated[asyncpg.Connection, Depends(acquire_connection)]):
         await connection.fetchval("SELECT 1")
         return {"status": "ok"}
 
-    @app.get("/v1/index", tags=["System"])
+    @app.get("/v1/index", tags=["System"], summary='Indexed block range', description='The chain ID and the first and last indexed block, both inclusive.')
     async def coverage(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -83,7 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"chain_id": config.chain_id, **row}
 
-    @app.get("/v1/pools/{address}/deposits", tags=["Pools"])
+    @app.get("/v1/pools/{address}/deposits", tags=["Pools"], summary='Pool deposits', description="A pool's commitments in leaf order, for rebuilding its Merkle tree. Page with `start` and `limit`.")
     async def deposits(
         address: EvmAddress,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -102,7 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return [dict(row) for row in rows]
 
-    @app.get("/v1/activity", tags=["Activity"])
+    @app.get("/v1/activity", tags=["Activity"], summary='Transaction feed', description='Confluxia transactions and their events, newest first. Filter by `contract` or `sender`, and pass `next_cursor` as `cursor` for older pages.')
     async def activity(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -113,7 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         return await activity_page(connection, config.chain_id, limit, cursor, contract, sender)
 
-    @app.get("/v1/volume", tags=["Activity"])
+    @app.get("/v1/volume", tags=["Activity"], summary='Protocol volume', description='Deposit, withdrawal and total volume in the chosen `period`.')
     async def volume(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -122,7 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await public_volume(connection, await snapshot(connection, config.chain_id), period)
 
-    @app.get("/v1/leaderboard", tags=["Activity"])
+    @app.get("/v1/leaderboard", tags=["Activity"], summary='Miner leaderboard', description="Linked miners ranked by their volume of the last 24 hours, with their UID and last epoch's reward when the chain state is available.")
     async def leaderboard(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -155,7 +155,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "actual_reward_wei": str(paid.get(row["hotkey"], 0)) if epoch else None} for row in rows
         ]}
 
-    @app.post("/v1/auth/challenge", tags=["Miners"])
+    @app.post("/v1/auth/challenge", tags=["Miners"], summary='Get a signing challenge', description='A one-use message, valid for five minutes, to sign with a hotkey for the named `purpose`. `attach_address` and `relay_poll` also need `evm_address`.')
     async def challenge(
         body: ChallengeRequest,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -172,7 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(409, "EVM address is already linked to another hotkey")
         return await issue_challenge(connection, config, body)
 
-    @app.post("/v1/miner/addresses", tags=["Miners"])
+    @app.post("/v1/miner/addresses", tags=["Miners"], summary='Link a wallet', description='Links an EVM address to a miner hotkey. Send `challenge_id` and `hotkey_signature` from `POST /v1/auth/challenge` with purpose `attach_address`, plus `evm_signature` of the same message.')
     async def attach(
         body: SignedAttachment,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -200,7 +200,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "EVM address is already attached")
         return AttachedAddress(**row)
 
-    @app.post("/v1/miner/addresses/query", tags=["Miners"])
+    @app.post("/v1/miner/addresses/query", tags=["Miners"], summary='My linked wallets', description="The signer's linked addresses and their volume. Send `challenge_id` and `hotkey_signature` from `POST /v1/auth/challenge` with purpose `list_addresses`.")
     async def addresses(
         body: SignedChallenge,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],

@@ -168,7 +168,7 @@ class EvmSigned(BaseModel):
 def register(app, connection, settings):
     Db, Config = Depends(connection), Depends(settings)
 
-    @app.get("/v1/status", tags=["System"])
+    @app.get("/v1/status", tags=["System"], summary='Chain and index status', description='Chain, netuid, indexed range, whether the index is synced, whether relaying is configured, and the contract addresses.')
     async def status(db=Db, cfg=Config):
         index = await db.fetchrow(
             """SELECT min(number) AS indexed_from, max(number) AS indexed_through, max(block_time) AS block_time,
@@ -185,7 +185,7 @@ def register(app, connection, settings):
             "contracts": [c.model_dump() for c in contracts.values()],
         }
 
-    @app.get("/v1/pools", tags=["Pools"])
+    @app.get("/v1/pools", tags=["Pools"], summary='List pools', description='Denomination, balance, deposits, withdrawals, unspent notes and latest Merkle root of each pool. `history_complete` is false if the index lacks deposits needed to rebuild the tree.')
     async def pools(db=Db, cfg=Config):
         state = await load_state(db, cfg.chain_id, "pools")
         block, block_time = state.pop("block_number"), state.pop("block_time")
@@ -208,7 +208,7 @@ def register(app, connection, settings):
             })
         return {"chain_id": cfg.chain_id, "block_number": block, "block_time": block_time, "items": items}
 
-    @app.post("/v1/pools/{address}/spent", tags=["Pools"])
+    @app.post("/v1/pools/{address}/spent", tags=["Pools"], summary='Check spent notes', description='For up to 100 `nullifier_hashes`, whether each is already spent. The answers are in the order asked.')
     async def spent(address: EvmAddress, body: Nullifiers, db=Db, cfg=Config):
         rows = await db.fetch(
             """SELECT arguments->>'nullifierHash' AS hash FROM contract_logs
@@ -218,11 +218,11 @@ def register(app, connection, settings):
         found = {row["hash"] for row in rows}
         return {"spent": [value.lower() in found for value in body.nullifier_hashes]}
 
-    @app.get("/v1/manager", tags=["Chain state"])
+    @app.get("/v1/manager", tags=["Chain state"], summary='Fee manager state', description='Fee, treasury, accrued fees, pending changes, exit delay, role members and custody.')
     async def manager(db=Db, cfg=Config):
         return await load_state(db, cfg.chain_id, "manager")
 
-    @app.get("/v1/relayers", tags=["Chain state"])
+    @app.get("/v1/relayers", tags=["Chain state"], summary='List relayers', description='Stake, capacity, unlock time, freeze status, recent relays and fees of every relayer, and whether it is polling for jobs.')
     async def relayers(db=Db, cfg=Config):
         state = await load_state(db, cfg.chain_id, "manager")
         rows = await db.fetch(
@@ -233,7 +233,7 @@ def register(app, connection, settings):
                 "total_shares": state["total_shares"],
                 "items": [{**operator_view(row), **activity[row["operator"]]} for row in rows]}
 
-    @app.get("/v1/relayers/{operator}", tags=["Chain state"])
+    @app.get("/v1/relayers/{operator}", tags=["Chain state"], summary='One relayer', description='The position and activity of one operator address, with the exit delay. 404 if it has no stake.')
     async def relayer(operator: EvmAddress, db=Db, cfg=Config):
         state = await load_state(db, cfg.chain_id, "manager")
         row = await db.fetchrow(
@@ -244,14 +244,14 @@ def register(app, connection, settings):
                 "exit_delay": state["exit_delay"], **operator_view(row),
                 **(await relay_activity(db, cfg, state["address"]))[row["operator"]]}
 
-    @app.get("/v1/subnet", tags=["Chain state"])
+    @app.get("/v1/subnet", tags=["Chain state"], summary='Subnet state', description='Alpha prices, weight-setting hyperparameters and neurons by UID.')
     async def subnet(db=Db, cfg=Config):
         market = await load_state(db, cfg.chain_id, "subnet")
         graph = await load_state(db, cfg.chain_id, "metagraph")
         return {**market, "metagraph_block": graph["block_number"],
                 "hyperparameters": graph["hyperparameters"], "neurons": graph["neurons"]}
 
-    @app.get("/v1/events", tags=["Activity"])
+    @app.get("/v1/events", tags=["Activity"], summary='Contract events', description='Every pool and manager event, newest first. Filter by `contract`, `name` or `operator`, and page with `cursor`.')
     async def events(
         db=Db, cfg=Config,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -293,14 +293,14 @@ def register(app, connection, settings):
         return {"items": items, "next_cursor": last and
                 f"{last['block_number']}:{last['tx_index']}:{last['tx_hash'].hex()}:{last['log_index']}"}
 
-    @app.get("/v1/transactions/{tx_hash}", tags=["Activity"])
+    @app.get("/v1/transactions/{tx_hash}", tags=["Activity"], summary='One transaction', description='A finalized Confluxia transaction and its events. 404 if it is not finalized or not from Confluxia.')
     async def transaction(tx_hash: Hash, db=Db, cfg=Config):
         page = await activity_page(db, cfg.chain_id, 1, None, None, None, bytes.fromhex(tx_hash[2:]))
         if not page["items"]:
             raise HTTPException(404, "Not finalized, or not a Confluxia transaction")
         return page["items"][0]
 
-    @app.post("/v1/validators/weights", tags=["Validators"])
+    @app.post("/v1/validators/weights", tags=["Validators"], summary='Epoch weights', description='Weights by hotkey for the latest finished epoch, and the amounts behind them. Validators only. Send `challenge_id` and `hotkey_signature` from `POST /v1/auth/challenge` with purpose `validator_weights`.')
     async def validator_weights(body: SignedChallenge, db=Db, cfg=Config):
         """Weights for the latest finished epoch, with the amounts they come from."""
         await consume_challenge(db, cfg, "validator_weights", body)
@@ -377,7 +377,7 @@ def register(app, connection, settings):
             "recent_jobs": [{**job, "tx": hex_string(job["tx"])} for job in jobs],
         }
 
-    @app.post("/v1/rewards/epoch", tags=["Validators"])
+    @app.post("/v1/rewards/epoch", tags=["Validators"], summary='Epoch reward inputs')
     async def rewards_epoch(body: SignedChallenge, db=Db, cfg=Config, epoch_block: int | None = None):
         """What the latest finished epoch, or an earlier stored one, is calculated from. Validators only:
         it ties every miner's hotkey to its linked wallets and their transactions."""
@@ -390,13 +390,13 @@ def register(app, connection, settings):
             raise HTTPException(404, "No inputs are stored for that epoch block")
         return json.loads(data)
 
-    @app.post("/v1/miner/status", tags=["Miners"])
+    @app.post("/v1/miner/status", tags=["Miners"], summary='Miner report')
     async def miner_status(body: SignedChallenge, db=Db, cfg=Config):
         """A miner's own registration, collateral, relay earnings and the traffic from its linked wallets."""
         hotkey = (await consume_challenge(db, cfg, "miner_status", body))["hotkey"]
         return await miner_report(db, cfg, hotkey)
 
-    @app.post("/v1/miner/evm/challenge", tags=["Miners"])
+    @app.post("/v1/miner/evm/challenge", tags=["Miners"], summary='Get a wallet challenge')
     async def miner_evm_challenge(body: EvmQuery, db=Db, cfg=Config):
         """Message for a miner's linked EVM wallet to sign in the web app."""
         return await issue_evm_challenge(db, cfg, "evm_miner_status", body.evm_address)
@@ -423,7 +423,7 @@ def register(app, connection, settings):
             raise HTTPException(401, "The session expired. Verify the wallet again.")
         return address
 
-    @app.post("/v1/miner/evm/status", tags=["Miners"])
+    @app.post("/v1/miner/evm/status", tags=["Miners"], summary='Miner report by wallet signature')
     async def miner_evm_status(body: EvmSigned, db=Db, cfg=Config):
         """The report of the hotkey that the signing wallet is linked to. Only the wallet's owner sees the link.
 
@@ -438,12 +438,12 @@ def register(app, connection, settings):
             token_hash(token), cfg.chain_id, address, SESSION_HOURS)
         return {**await evm_view(db, cfg, address), "session": token, "session_expires_at": expires}
 
-    @app.post("/v1/miner/evm/report", tags=["Miners"])
+    @app.post("/v1/miner/evm/report", tags=["Miners"], summary='Miner report by session', description='The same report, for the `Authorization: Bearer <session>` that `/v1/miner/evm/status` returned.')
     async def miner_evm_report(db=Db, cfg=Config, authorization: Annotated[str | None, Header()] = None):
         """The same report, for a wallet with an open session."""
         return await evm_view(db, cfg, await session_address(db, cfg, authorization))
 
-    @app.post("/v1/miner/evm/logout", tags=["Miners"])
+    @app.post("/v1/miner/evm/logout", tags=["Miners"], summary='End a wallet session', description='Deletes the session of the `Authorization: Bearer` token.')
     async def miner_evm_logout(db=Db, cfg=Config, authorization: Annotated[str | None, Header()] = None):
         _, _, token = (authorization or "").partition(" ")
         await db.execute("DELETE FROM evm_sessions WHERE token_hash=$1", token_hash(token))
