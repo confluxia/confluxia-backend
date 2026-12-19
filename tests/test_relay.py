@@ -257,6 +257,10 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             picked = [post('quote', pool=pool, recipient=recipient).json()['operator'] for _ in range(60)]
             self.assertGreater(picked.count(big), 45)
             self.assertNotIn(our_address, picked)
+            # A user can choose the relayer. One that cannot take the job is not replaced by another.
+            chosen = [post('quote', pool=pool, recipient=recipient, operator=op).json()['operator'] for _ in range(10)]
+            self.assertEqual(set(chosen), {op})
+            self.assertEqual(post('quote', pool=pool, recipient=recipient, operator='0x'+'0c'*20).status_code, 503)
             # A hotkey cannot act as admin, even a configured validator.
             self.assertEqual(client.post('/v1/auth/challenge', json=dict(
                 hotkey=validator.hotkey, purpose='admin_disable_relaying')).status_code, 422)

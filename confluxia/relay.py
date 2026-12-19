@@ -31,6 +31,7 @@ class Quote(BaseModel):
     model_config = ConfigDict(extra='forbid')
     pool: EvmAddress
     recipient: EvmAddress
+    operator: EvmAddress | None = None  # The relayer the user chose. Without it one is picked.
 
 
 class Ticket(BaseModel):
@@ -382,7 +383,9 @@ def register(app, connection, settings):
                 return dict(token=token, operator=op, fee=str(fee))
 
             mode, ours = await relay_mode(db, cfg.chain_id)
+            chosen = body.operator and body.operator.lower()
             if mode == 'private':
+                check(chosen in (None, ours), 'That relayer is not available', 503)
                 check(ours != recipient and await db.fetchval(
                     """SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2 AND NOT paused
                        AND seen>now()-interval '30 seconds'""", manager, ours), 'The relayer is offline', 503)
@@ -392,8 +395,8 @@ def register(app, connection, settings):
                 JOIN miner_settings g ON g.chain_id=$3 AND g.hotkey=o.hotkey AND g.relayer_enabled
                 JOIN operator_state s ON s.chain_id=$3 AND s.operator=o.operator AND s.alpha_rao>0
                 WHERE o.manager=$1 AND NOT o.paused
-                AND o.seen>now()-interval '30 seconds' AND o.operator<>$2
-                ORDER BY -ln(1-random())/s.alpha_rao::float8 LIMIT 8""", manager, recipient, cfg.chain_id)
+                AND o.seen>now()-interval '30 seconds' AND o.operator<>$2 AND ($4::text IS NULL OR o.operator=$4)
+                ORDER BY -ln(1-random())/s.alpha_rao::float8 LIMIT 8""", manager, recipient, cfg.chain_id, chosen)
             for miner in candidates:
                 op, key = miner['operator'], miner['hotkey']
                 if not await db.fetchval("""SELECT 1 FROM relay_operators WHERE manager=$1 AND operator=$2
