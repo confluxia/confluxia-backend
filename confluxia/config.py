@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from scalecodec.utils.ss58 import ss58_decode, ss58_encode
 
 EvmAddress = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{40}$")]
+Hash = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{64}$")]
 
 
 def hotkey_public_key(hotkey: str) -> bytes:

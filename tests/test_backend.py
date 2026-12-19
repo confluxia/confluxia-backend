@@ -209,11 +209,14 @@ class BackendTest(unittest.TestCase):
             self.assertEqual(len(activity(pool=OTHER_POOL, recipient=caller)["items"]), 1)
             self.assertEqual(activity(method="withdraw", caller=recipient)["items"], [])
             self.assertEqual(activity(block_number=0)["items"], [])
+            self.assertEqual(activity(tx_hash="0x" + proxy.hex())["items"], [item])
+            self.assertEqual(activity(tx_hash="0x" + proxy.hex().upper(), caller=recipient)["items"], [])
+            self.assertEqual(activity(tx_hash="0x" + "00" * 32)["items"], [])
             self.assertEqual(activity(pool=POOL, caller=caller), activity(contract=POOL, sender=caller))
 
             for params in (dict(method="deposit", recipient=recipient), dict(recipient="invalid"),
                            dict(caller="invalid"), dict(pool="invalid"), dict(block_number=-1),
-                           dict(block_number=2**63), dict(caller=caller, sender=recipient),
+                           dict(block_number=2**63), dict(caller=caller, sender=recipient), dict(tx_hash="0x12"),
                            dict(pool=POOL, contract=OTHER_POOL)):
                 with self.subTest(params=params):
                     self.assertEqual(client.get("/v1/activity", params=params).status_code, 422)

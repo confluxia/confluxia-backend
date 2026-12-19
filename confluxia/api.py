@@ -13,7 +13,7 @@ from .auth import (
     issue_challenge,
 )
 from .activity import activity_page
-from .config import EvmAddress, Settings
+from .config import EvmAddress, Hash, Settings
 from .db import initialize_schema
 from .miners import forget_hotkeys, registered_uids
 from .stats import (
@@ -167,6 +167,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             description="Withdrawal recipient address. Implies method=withdraw.",
         )] = None,
         block_number: Annotated[int | None, Query(ge=0, lt=2**63, description="Exact indexed block height.")] = None,
+        tx_hash: Annotated[Hash | None, Query(description="Exact transaction hash.")] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: Annotated[str | None, Query(max_length=100)] = None,
         contract: Annotated[EvmAddress | None, Query(include_in_schema=False)] = None,
@@ -188,6 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await activity_page(
             connection, config.chain_id, limit, cursor, method=method, caller=caller or sender,
             pool=pool or contract, recipient=recipient, block_number=block_number,
+            tx_hash=bytes.fromhex(tx_hash[2:]) if tx_hash else None,
         )
 
     @app.get("/v1/volume", tags=["Analytics"], summary="Get volume by pool and time window")

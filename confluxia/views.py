@@ -10,14 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .activity import activity_page, hex_string
 from .auth import SignedChallenge, consume_challenge, consume_evm_challenge, issue_evm_challenge
-from .config import EvmAddress, load_contracts
+from .config import EvmAddress, Hash, load_contracts
 from .rewards import allocate, collect_inputs, fee_percent, reward_scores
 from .scoring import fee_pot, payouts, score
 from .stats import miner_volume, snapshot
 
 # Bittensor produces a block every 12 seconds. Older state than this must not back a relay.
 MAX_STATE_AGE = 120
-Hash = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{64}$")]
 
 
 class Nullifiers(BaseModel):
