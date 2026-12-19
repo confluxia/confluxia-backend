@@ -180,22 +180,32 @@ def register(app, connection, settings):
     def validator_purpose(body):
         return f"admin_validator_{'add' if body.add else 'remove'}_{body.hotkey}"
 
-    @app.get('/v1/validators', tags=['Admin'], summary='List validator hotkeys')
+    @app.get("/v1/validators", tags=["Protocol & subnet"], summary="Get validator access settings")
     async def validators(db=Depends(connection), cfg=Depends(settings)):
-        """Hotkeys that may fetch weights: those in the environment and those that an admin added."""
+        """Lists configured and admin-added hotkeys and the `permit_access` flag. Hotkeys admitted by permit
+        alone are not enumerated."""
         added = await db.fetch('SELECT hotkey, added_at FROM validator_hotkeys WHERE chain_id=$1 ORDER BY added_at',
                                cfg.chain_id)
         return dict(configured=sorted(cfg.validator_hotkeys), added=[dict(row) for row in added],
                     permit_access=cfg.validator_permit_access)
 
-    @app.post('/v1/admin/validators/challenge', tags=['Admin'], summary='Get a validator change challenge', description="Returns a message for the admin's EVM wallet to sign (`personal_sign`), before `/v1/admin/validators/change`.")
+    @app.post(
+        "/v1/admin/validators/challenge", tags=["Administration"],
+        summary="Request a validator access challenge",
+    )
     async def validator_challenge(body: ValidatorChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Specify the validator hotkey and whether to add or remove it.
+        Sign the returned message for `POST /v1/admin/validators/change`."""
         check_hotkey(body.hotkey)
         return await issue_admin_challenge(db, cfg, validator_purpose(body), body.evm_address)
 
-    @app.post('/v1/admin/validators/change', tags=['Admin'], summary='Add or remove a validator')
+    @app.post(
+        "/v1/admin/validators/change", tags=["Administration"],
+        summary="Add or remove a validator allowlist entry",
+    )
     async def validator_change(body: ValidatorSigned, db=Depends(connection), cfg=Depends(settings)):
-        """Relayer manager admins only. Adds or removes a hotkey that may fetch weights, with no restart."""
+        """Updates the database allowlist immediately. Environment settings and validator permit access remain
+        independent."""
         check_hotkey(body.hotkey)
         async with db.transaction():
             admin = await consume_admin_challenge(db, cfg, validator_purpose(body), body.challenge_id, body.evm_signature)
@@ -206,20 +216,27 @@ def register(app, connection, settings):
                 await db.execute('DELETE FROM validator_hotkeys WHERE chain_id=$1 AND hotkey=$2', cfg.chain_id, body.hotkey)
         return await validators(db, cfg)
 
-    @app.get('/v1/rewards', tags=['Admin'], summary='Gas reward rate')
+    @app.get("/v1/rewards", tags=["Protocol & subnet"], summary="Get the withdrawal fee reward multiplier")
     async def rewards_config(db=Depends(connection), cfg=Depends(settings)):
-        """The gas reward multiplier that the owner set, in percent."""
+        """Returns `fee_reward_percent` and its allowed range. This percentage applies to protocol fees on
+        withdrawals to linked wallets. Direct transaction gas is scored separately."""
         from .rewards import fee_percent
         return dict(fee_reward_percent=await fee_percent(db, cfg), min_percent=100, max_percent=200)
 
     # The percentage is part of the purpose, which the signed message names, so a signature fixes the value.
-    @app.post('/v1/admin/rewards/challenge', tags=['Admin'], summary='Get a reward rate challenge', description="Returns a message for the admin's EVM wallet to sign (`personal_sign`), before `/v1/admin/rewards/percent`.")
+    @app.post("/v1/admin/rewards/challenge", tags=["Administration"], summary="Request a fee reward challenge")
     async def percent_challenge(body: PercentChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Specify the new withdrawal fee reward percentage.
+        Sign the returned message for `POST /v1/admin/rewards/percent`."""
         return await issue_admin_challenge(db, cfg, f'admin_fee_percent_{body.percent}', body.evm_address)
 
-    @app.post('/v1/admin/rewards/percent', tags=['Admin'], summary='Set the reward rate')
+    @app.post(
+        "/v1/admin/rewards/percent", tags=["Administration"],
+        summary="Set the withdrawal fee reward multiplier",
+    )
     async def set_percent(body: PercentSigned, db=Depends(connection), cfg=Depends(settings)):
-        """Relayer manager admins only. Sets the multiplier of the gas reward from 100 to 200 percent."""
+        """Sets the multiplier for eligible protocol fees to 100–200 percent. This does not change the fee
+        charged to users or the direct gas reward."""
         async with db.transaction():
             admin = await consume_admin_challenge(db, cfg, f'admin_fee_percent_{body.percent}',
                                                   body.challenge_id, body.evm_signature)
@@ -228,9 +245,12 @@ def register(app, connection, settings):
                              cfg.chain_id, body.percent, admin)
         return dict(fee_reward_percent=body.percent)
 
-    @app.post('/v1/admin/relaying/challenge', tags=['Admin'], summary='Get a relaying switch challenge')
+    @app.post(
+        "/v1/admin/relaying/challenge", tags=["Administration"],
+        summary="Request a public relaying switch challenge",
+    )
     async def admin_challenge(body: AdminChallenge, db=Depends(connection), cfg=Depends(settings)):
-        """Message for a relayer manager admin to sign with its EVM wallet."""
+        """Set `enabled` to match the intended enable or disable action and sign the returned message."""
         purpose: AdminPurpose = 'admin_enable_relaying' if body.enabled else 'admin_disable_relaying'
         return await issue_admin_challenge(db, cfg, purpose, body.evm_address)
 
@@ -243,18 +263,28 @@ def register(app, connection, settings):
                              cfg.chain_id, value, admin)
         return dict(relaying_enabled=value)
 
-    @app.post('/v1/admin/relaying/enable', tags=['Admin'], summary='Switch miner relaying on')
+    @app.post(
+        "/v1/admin/relaying/enable", tags=["Administration"],
+        summary="Enable public relaying across miners",
+    )
     async def admin_enable(body: AdminSigned, db=Depends(connection), cfg=Depends(settings)):
-        """Relayer manager admins only. Lets miners that opted in relay again."""
+        """Allows opted-in miners to relay when the service is in public mode. Does not change the selected
+        mode."""
         return await admin_switch(body, cfg, db, True)
 
-    @app.post('/v1/admin/relaying/disable', tags=['Admin'], summary='Switch miner relaying off')
+    @app.post(
+        "/v1/admin/relaying/disable", tags=["Administration"],
+        summary="Disable public relaying across miners",
+    )
     async def admin_disable(body: AdminSigned, db=Depends(connection), cfg=Depends(settings)):
-        """Relayer manager admins only. Stops new relay assignments for every miner at once."""
+        """Stops new public assignments. Private mode and settlement of accepted jobs are unaffected."""
         return await admin_switch(body, cfg, db, False)
 
-    @app.get('/v1/relay', tags=['Relay'], summary='Relay availability', description='Whether relaying is available, the mode (`private` or `public`), the fee in basis points and whether the private relayer is online.')
+    @app.get("/v1/relay", tags=["Relayed withdrawals"], summary="Check relay availability and fees")
     async def info(db=Depends(connection), cfg=Depends(settings)):
+        """Returns the mode and fee in basis points. `configured` indicates a relay manager, `open` is the
+        miner switch and `enabled` reflects the selected mode. Check `private_online` separately in private
+        mode."""
         open_ = await relaying_open(db, cfg.chain_id)
         mode, ours = await relay_mode(db, cfg.chain_id)
         online = mode == 'private' and bool(await db.fetchval(
@@ -268,14 +298,20 @@ def register(app, connection, settings):
     def mode_purpose(body):
         return f"admin_relay_mode_{body.mode}_{(body.private_relayer or '-').lower()}"
 
-    @app.post('/v1/admin/relaying/mode/challenge', tags=['Admin'], summary='Get a relay mode challenge', description="Returns a message for the admin's EVM wallet to sign (`personal_sign`), before `/v1/admin/relaying/mode`.")
+    @app.post(
+        "/v1/admin/relaying/mode/challenge", tags=["Administration"],
+        summary="Request a relay mode challenge",
+    )
     async def mode_challenge(body: ModeChallenge, db=Depends(connection), cfg=Depends(settings)):
+        """Choose `public` or `private`. Private mode requires `private_relayer`. Sign the returned message for
+        `POST /v1/admin/relaying/mode`."""
         check(body.mode == 'public' or body.private_relayer, 'Private mode needs a relayer address', 422)
         return await issue_admin_challenge(db, cfg, mode_purpose(body), body.evm_address)
 
-    @app.post('/v1/admin/relaying/mode', tags=['Admin'], summary='Set the relay mode')
+    @app.post("/v1/admin/relaying/mode", tags=["Administration"], summary="Select public or private relaying")
     async def set_mode(body: ModeSigned, db=Depends(connection), cfg=Depends(settings)):
-        """Relayer manager admins only. Switches between our own relayer and the miners' relayers."""
+        """Selects staked miner operators or the designated private relayer. The public relaying switch is
+        managed separately."""
         address = body.private_relayer and body.private_relayer.lower()
         async with db.transaction():
             admin = await consume_admin_challenge(db, cfg, mode_purpose(body), body.challenge_id, body.evm_signature)
@@ -285,8 +321,10 @@ def register(app, connection, settings):
         mode, ours = await relay_mode(db, cfg.chain_id)
         return dict(mode=mode, private_relayer=ours)
 
-    @app.get('/v1/relay/totals', tags=['Relay'], summary='Relay totals', description='Finalized relay jobs, volume and fees of the last 24 hours.')
+    @app.get("/v1/relay/totals", tags=["Analytics"], summary="Get 24-hour relay totals")
     async def totals(db=Depends(connection), cfg=Depends(enabled)):
+        """Counts jobs finalized in the last 24 hours and sums their volume, relayer fees and protocol fees in
+        wei. Requires a configured relay manager and a current index."""
         await fresh(db, cfg.chain_id)
         row = await db.fetchrow("""SELECT count(*) AS jobs, coalesce(sum(amount),0)::text AS volume,
             coalesce(sum(fee),0)::text AS relay, coalesce(sum(protocol_fee),0)::text AS protocol
@@ -301,14 +339,15 @@ def register(app, connection, settings):
                          cfg.chain_id, hotkey, value)
         return dict(hotkey=hotkey, relayer_enabled=value)
 
-    @app.post('/v1/miner/relayer/enable', tags=['Relay'], summary='Turn relaying on')
+    @app.post("/v1/miner/relayer/enable", tags=["Miner accounts"], summary="Opt a miner into public relaying")
     async def enable_relayer(body: SignedChallenge, db=Depends(connection), cfg=Depends(settings)):
-        """Opt the signing miner into relaying. Its linked addresses may then poll for jobs."""
+        """Use `enable_relayer` to let eligible operators linked to this hotkey poll for public jobs."""
         return await switch(body, cfg, db, 'enable_relayer', True)
 
-    @app.post('/v1/miner/relayer/disable', tags=['Relay'], summary='Turn relaying off')
+    @app.post("/v1/miner/relayer/disable", tags=["Miner accounts"], summary="Opt a miner out of public relaying")
     async def disable_relayer(body: SignedChallenge, db=Depends(connection), cfg=Depends(settings)):
-        """Stop new assignments to the signing miner. Jobs already accepted may still settle."""
+        """Use `disable_relayer` to stop new assignments to this hotkey's operators. Accepted jobs may still
+        settle."""
         return await switch(body, cfg, db, 'disable_relayer', False)
 
     async def next_job(db, manager, op):
@@ -321,15 +360,18 @@ def register(app, connection, settings):
                     nullifier=job['nullifier'], digest=job['digest'].hex(), fee=str(int(job['fee'])),
                     deadline=int(job['deadline'].timestamp()), manager=manager)
 
-    @app.post('/v1/relay/private/challenge', tags=['Relay'], summary='Get a private relayer challenge', description="Returns a message for the private relayer's EVM key to sign, before `/v1/relay/private/poll`.")
+    @app.post("/v1/relay/private/challenge", tags=["Relayer jobs"], summary="Request a private relayer challenge")
     async def private_challenge(body: PrivateChallenge, db=Depends(connection), cfg=Depends(enabled)):
+        """Sign the message with the configured private relayer's EVM key before calling
+        `POST /v1/relay/private/poll`."""
         mode, ours = await relay_mode(db, cfg.chain_id)
         check(mode == 'private' and body.evm_address.lower() == ours, 'Not the private relayer', 403)
         return await issue_evm_challenge(db, cfg, 'relay_private_poll', body.evm_address)
 
-    @app.post('/v1/relay/private/poll', tags=['Relay'], summary='Poll for a job (private)')
+    @app.post("/v1/relay/private/poll", tags=["Relayer jobs"], summary="Poll for a private relayer job")
     async def private_poll(body: AdminSigned, db=Depends(connection), cfg=Depends(enabled)):
-        """Our own relayer's next job. It signs with its EVM key alone: no miner, stake or opt-in."""
+        """Returns the designated private relayer's next ready job or null. Private polling uses only the
+        relayer's EVM signature."""
         op = await consume_evm_challenge(db, cfg, 'relay_private_poll', body.challenge_id, body.evm_signature)
         mode, ours = await relay_mode(db, cfg.chain_id)
         check(mode == 'private' and op == ours, 'Not the private relayer', 403)
@@ -341,9 +383,10 @@ def register(app, connection, settings):
             check(not row['paused'], 'Paused', 403)
             return await next_job(db, manager, op)
 
-    @app.post('/v1/relay/poll', tags=['Relay'], summary='Poll for a job (miner)')
+    @app.post("/v1/relay/poll", tags=["Relayer jobs"], summary="Poll for a public relayer job")
     async def poll(body: SignedAttachment, db=Depends(connection), cfg=Depends(enabled)):
-        """A miner relayer's next job, in public mode."""
+        """Use `POST /v1/auth/challenge` with `relay_poll` and the linked operator address. Supply both
+        signatures. Returns the next ready job or null."""
         auth = await consume_challenge(db, cfg, 'relay_poll', body)
         op, key, manager = auth['evm_address'], auth['hotkey'], cfg.relay_manager.lower()
         check(await db.fetchval('SELECT 1 FROM miner_addresses WHERE chain_id=$3 AND evm_address=$1 AND hotkey=$2',
@@ -361,8 +404,10 @@ def register(app, connection, settings):
             check(await available(db, cfg.chain_id, manager, op) >= 0, 'Registration or stake required')
             return await next_job(db, manager, op)
 
-    @app.post('/v1/relay/quote', tags=['Relay'], summary='Reserve a relayer', description="Step 1 of a relayed withdrawal. Reserves a relayer for a pool and recipient and returns a `token`, the relayer's address and its fee. Pass `operator` to choose the relayer in public mode.")
+    @app.post("/v1/relay/quote", tags=["Relayed withdrawals"], summary="Reserve a relayer for a withdrawal")
     async def quote(body: Quote, db=Depends(connection), cfg=Depends(enabled)):
+        """Returns a quote `token`, operator address and fee in wei for the pool and recipient. In public mode,
+        pass `operator` to request a specific relayer."""
         pool, recipient, manager = body.pool.lower(), body.recipient.lower(), cfg.relay_manager.lower()
         check(pool in pools(cfg.contracts_file) and int(recipient, 16), 'Invalid pool or recipient', 422)
         if (await relay_mode(db, cfg.chain_id))[0] == 'public':
@@ -407,8 +452,10 @@ def register(app, connection, settings):
                 return await reserve(op, key)
             raise HTTPException(503, 'No miner with available collateral')
 
-    @app.post('/v1/relay/proof', tags=['Relay'], summary='Submit a withdrawal proof', description='Step 2. Sends the proof for a quoted `token`. It is checked on chain before the relayer gets the job.')
+    @app.post("/v1/relay/proof", tags=["Relayed withdrawals"], summary="Submit the withdrawal proof")
     async def submit(body: Proof, db=Depends(connection), cfg=Depends(enabled)):
+        """Simulates the withdrawal against finalized chain state. A successful check marks the job ready for
+        the relayer. This request does not broadcast a transaction."""
         async with db.transaction(), open_rpc(cfg.rpc_url) as w:
             j = await db.fetchrow("""SELECT * FROM relay_jobs WHERE ticket=$1 AND manager=$2 AND state='quoted'
                 AND deadline>clock_timestamp() FOR UPDATE""", ticket(body.token), cfg.relay_manager.lower())
@@ -428,8 +475,10 @@ def register(app, connection, settings):
                 raise HTTPException(409, 'Duplicate withdrawal') from None
         return dict(state='ready')
 
-    @app.post('/v1/relay/accept', tags=['Relay'], summary='Accept a job', description="For relayers. Takes the job with the operator's EVM signature and returns the calldata to send.")
+    @app.post("/v1/relay/accept", tags=["Relayer jobs"], summary="Accept a job and obtain calldata")
     async def accept(body: Acceptance, db=Depends(connection), cfg=Depends(enabled)):
+        """The assigned operator signs the job acceptance. A successful acceptance returns the withdrawal
+        calldata for the operator to submit."""
         async with db.transaction():
             manager = cfg.relay_manager.lower()
             j = await db.fetchrow("""SELECT * FROM relay_jobs WHERE manager=$1 AND id=$2
@@ -464,8 +513,9 @@ def register(app, connection, settings):
                 body.id, body.signature))
             return dict(calldata='0x'+j['calldata'].hex())
 
-    @app.post('/v1/relay/status', tags=['Relay'], summary='Relay job status', description='Step 3. The state of the job of a `token`, and its transaction hash once known.')
+    @app.post("/v1/relay/status", tags=["Relayed withdrawals"], summary="Track the withdrawal job")
     async def status(body: Ticket, db=Depends(connection), cfg=Depends(enabled)):
+        """Returns the state of the job associated with the quote `token` and the transaction hash once known."""
         j = await db.fetchrow("""SELECT state,tx FROM relay_jobs WHERE ticket=$1 AND manager=$2""",
                               ticket(body.token), cfg.relay_manager.lower())
         check(j, status=404)

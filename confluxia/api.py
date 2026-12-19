@@ -28,14 +28,58 @@ from .stats import (
 
 # The groups of the API docs, in the order they are listed. Every route belongs to one.
 API_TAGS = [
-    {"name": "System", "description": "Health and indexing state."},
-    {"name": "Pools", "description": "Pool balances, deposits and spent notes."},
-    {"name": "Activity", "description": "Volume, transactions, events and the leaderboard."},
-    {"name": "Chain state", "description": "Indexed state of the fee manager, relayers and subnet."},
-    {"name": "Miners", "description": "Linking wallets and reading a miner's own report."},
-    {"name": "Validators", "description": "Weights and reward inputs, for validator hotkeys only."},
-    {"name": "Relay", "description": "Relayed withdrawals, for users and relayers."},
-    {"name": "Admin", "description": "Settings. Changes need a relayer manager admin's signature."},
+    {
+        "name": "Service & indexing",
+        "description": "Check database connectivity, index coverage and synchronization.",
+    },
+    {
+        "name": "Pools & notes",
+        "description": "Inspect pool state, retrieve commitments and check nullifier hashes.",
+    },
+    {
+        "name": "Transactions & events",
+        "description": "Explore indexed transactions and contract logs, including activity for a sender or contract.",
+    },
+    {
+        "name": "Analytics",
+        "description": "Compare aggregate volume, miner rankings and relay totals.",
+    },
+    {
+        "name": "Protocol & subnet",
+        "description": "Read public manager and subnet state, validator access rules and reward settings.",
+    },
+    {
+        "name": "Relayer directory",
+        "description": "Inspect public operator positions, capacity, polling status and relay activity.",
+    },
+    {
+        "name": "Relayed withdrawals",
+        "description": "Check availability, get a quote, submit a proof and track a withdrawal.",
+    },
+    {
+        "name": "Hotkey authentication",
+        "description": "Shared challenge for miner accounts, public relayer polling and validator epoch requests.",
+    },
+    {
+        "name": "Miner accounts",
+        "description": "Use a miner hotkey to manage wallets and relaying or read the miner's report.",
+    },
+    {
+        "name": "Miner wallet sessions",
+        "description": "Verify an EVM wallet to access its linked miner's report in the web app.",
+    },
+    {
+        "name": "Validator epochs",
+        "description": "Authorized validators need a fresh `validator_weights` challenge for each request.",
+    },
+    {
+        "name": "Relayer jobs",
+        "description": "Poll for and accept withdrawal jobs as a public or private relayer.",
+    },
+    {
+        "name": "Administration",
+        "description": "Request a challenge and sign it with a relayer manager admin wallet to change settings.",
+    },
 ]
 
 
@@ -67,23 +111,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    @app.get("/health", tags=["System"], summary='Health check', description='Answers `ok` when the API can reach its database.')
+    @app.get("/health", tags=["Service & indexing"], summary="Check API and database health")
     async def health(connection: Annotated[asyncpg.Connection, Depends(acquire_connection)]):
+        """Returns `ok` when the API can query PostgreSQL."""
         await connection.fetchval("SELECT 1")
         return {"status": "ok"}
 
-    @app.get("/v1/index", tags=["System"], summary='Indexed block range', description='The chain ID and the first and last indexed block, both inclusive.')
+    @app.get("/v1/index", tags=["Service & indexing"], summary="Get the indexed block range")
     async def coverage(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
     ):
+        """Returns the chain ID and inclusive first and last indexed block numbers. Both heights are null
+        before the first batch."""
         row = await connection.fetchrow(
             """SELECT min(number) AS indexed_from, max(number) AS indexed_through
                FROM indexed_blocks WHERE chain_id=$1""", config.chain_id,
         )
         return {"chain_id": config.chain_id, **row}
 
-    @app.get("/v1/pools/{address}/deposits", tags=["Pools"], summary='Pool deposits', description="A pool's commitments in leaf order, for rebuilding its Merkle tree. Page with `start` and `limit`.")
+    @app.get(
+        "/v1/pools/{address}/deposits", tags=["Pools & notes"],
+        summary="List deposit commitments in leaf order",
+    )
     async def deposits(
         address: EvmAddress,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -91,6 +141,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         start: Annotated[int, Query(ge=0, lt=2**20)] = 0,
         limit: Annotated[int, Query(ge=1, le=2048)] = 2048,
     ):
+        """Use `start` for the first leaf index and `limit` for the page size (up to 2,048)."""
         rows = await connection.fetch(
             """SELECT (arguments->>'leafIndex')::integer AS "leafIndex",
                       arguments->>'commitment' AS commitment
@@ -102,32 +153,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return [dict(row) for row in rows]
 
-    @app.get("/v1/activity", tags=["Activity"], summary='Transaction feed', description='Confluxia transactions and their events, newest first. Filter by `contract` or `sender`, and pass `next_cursor` as `cursor` for older pages.')
+    @app.get("/v1/activity", tags=["Transactions & events"], summary="Browse finalized transactions")
     async def activity(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
+        method: Annotated[str | None, Query(
+            pattern=r"^[a-zA-Z_$][a-zA-Z0-9_$]*$", max_length=128,
+            description="Exact contract method name, e.g. deposit or withdraw.",
+        )] = None,
+        caller: Annotated[EvmAddress | None, Query(description="EVM address that sent the transaction.")] = None,
+        pool: Annotated[EvmAddress | None, Query(description="Pool contract address.")] = None,
+        recipient: Annotated[EvmAddress | None, Query(
+            description="Withdrawal recipient address. Implies method=withdraw.",
+        )] = None,
+        block_number: Annotated[int | None, Query(ge=0, lt=2**63, description="Exact indexed block height.")] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: Annotated[str | None, Query(max_length=100)] = None,
-        contract: EvmAddress | None = None,
-        sender: EvmAddress | None = None,
+        contract: Annotated[EvmAddress | None, Query(include_in_schema=False)] = None,
+        sender: Annotated[EvmAddress | None, Query(include_in_schema=False)] = None,
     ):
-        return await activity_page(connection, config.chain_id, limit, cursor, contract, sender)
+        """Returns transactions with their events, newest first. Combine filters to narrow the results.
+        Deposit and withdrawal searches include pool events emitted through intermediaries.
+        Use `recipient` alone or with `method=withdraw`. Other methods with `recipient` return 422.
+        Pass `next_cursor` as `cursor` with the same filters for older pages."""
+        if recipient:
+            if method not in (None, "withdraw"):
+                raise HTTPException(422, "recipient only applies to method=withdraw")
+            method = "withdraw"
+        # Older clients send sender and contract. Reject contradictory aliases.
+        if caller and sender and caller.lower() != sender.lower():
+            raise HTTPException(422, "caller and sender must match")
+        if pool and contract and pool.lower() != contract.lower():
+            raise HTTPException(422, "pool and contract must match")
+        return await activity_page(
+            connection, config.chain_id, limit, cursor, method=method, caller=caller or sender,
+            pool=pool or contract, recipient=recipient, block_number=block_number,
+        )
 
-    @app.get("/v1/volume", tags=["Activity"], summary='Protocol volume', description='Deposit, withdrawal and total volume in the chosen `period`.')
+    @app.get("/v1/volume", tags=["Analytics"], summary="Get volume by pool and time window")
     async def volume(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
         period: Literal["1h", "24h", "7d", "30d", "all"] = "24h",
     ) -> PublicVolumeResponse:
+        """Returns deposit, withdrawal and total volume across all windows. The `period` parameter selects the
+        time range for the 24 intervals in `series`."""
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await public_volume(connection, await snapshot(connection, config.chain_id), period)
 
-    @app.get("/v1/leaderboard", tags=["Activity"], summary='Miner leaderboard', description="Linked miners ranked by their volume of the last 24 hours, with their UID and last epoch's reward when the chain state is available.")
+    @app.get("/v1/leaderboard", tags=["Analytics"], summary="Rank miners by 24-hour volume")
     async def leaderboard(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
     ):
+        """Ranks linked hotkeys by gross volume. When available, `uid` identifies the neuron, `reward_wei` is
+        the last finished epoch's score and `actual_reward_wei` is its weight-based allocation."""
         rows = await connection.fetch(
             """SELECT a.hotkey,
                       sum(e.amount_wei) AS volume
@@ -155,12 +236,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "actual_reward_wei": str(paid.get(row["hotkey"], 0)) if epoch else None} for row in rows
         ]}
 
-    @app.post("/v1/auth/challenge", tags=["Miners"], summary='Get a signing challenge', description='A one-use message, valid for five minutes, to sign with a hotkey for the named `purpose`. `attach_address` and `relay_poll` also need `evm_address`.')
+    @app.post("/v1/auth/challenge", tags=["Hotkey authentication"], summary="Request a single-use hotkey challenge")
     async def challenge(
         body: ChallengeRequest,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
     ) -> ChallengeResponse:
+        """Sign the returned UTF-8 message with the hotkey within five minutes. For `attach_address` and
+        `relay_poll`, also supply `evm_address` and sign the same message with that wallet. The
+        `validator_weights` purpose requires validator access."""
         # Refuse here, before anyone is asked to sign for a link that cannot be made.
         if body.purpose == "attach_address":
             holder = await connection.fetchval(
@@ -172,12 +256,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(409, "EVM address is already linked to another hotkey")
         return await issue_challenge(connection, config, body)
 
-    @app.post("/v1/miner/addresses", tags=["Miners"], summary='Link a wallet', description='Links an EVM address to a miner hotkey. Send `challenge_id` and `hotkey_signature` from `POST /v1/auth/challenge` with purpose `attach_address`, plus `evm_signature` of the same message.')
+    @app.post("/v1/miner/addresses", tags=["Miner accounts"], summary="Link an EVM wallet to a miner")
     async def attach(
         body: SignedAttachment,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
     ) -> AttachedAddress:
+        """Use `attach_address`. Send the challenge ID and both the hotkey and EVM signatures over the same
+        message."""
         async with connection.transaction():
             authorized = await consume_challenge(connection, config, "attach_address", body)
             # The wallet signed this request, so it may leave a hotkey that is no longer on the subnet.
@@ -200,12 +286,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "EVM address is already attached")
         return AttachedAddress(**row)
 
-    @app.post("/v1/miner/addresses/query", tags=["Miners"], summary='My linked wallets', description="The signer's linked addresses and their volume. Send `challenge_id` and `hotkey_signature` from `POST /v1/auth/challenge` with purpose `list_addresses`.")
+    @app.post("/v1/miner/addresses/query", tags=["Miner accounts"], summary="List linked wallets and traffic")
     async def addresses(
         body: SignedChallenge,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
     ) -> MinerVolumeResponse:
+        """Use `list_addresses` to read the signing miner's linked addresses and per-address and combined
+        volume."""
         authorized = await consume_challenge(connection, config, "list_addresses", body)
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await miner_volume(connection, await snapshot(connection, config.chain_id), authorized["hotkey"])

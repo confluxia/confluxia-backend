@@ -14,13 +14,16 @@ from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 from scalecodec.utils.ss58 import ss58_encode
 
+from confluxia.abi import calldata
 from confluxia.api import create_app
 from confluxia.config import IndexerSettings, Settings
 from confluxia.db import initialize_schema
 from confluxia.indexer import DEPOSIT, WITHDRAWAL, Indexer
+from confluxia.relay import WITHDRAW
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 POOL = "0xd65cf68d25d5885c74a016ab12eb3c1956437d7d"
+OTHER_POOL = "0xa71e2f77e5cd3229ed07f35e518de93d1cd81a3f"
 PROXY = "0x" + "02" * 20
 CHAIN_ID = 945
 DENOMINATION = 10**18
@@ -47,12 +50,13 @@ class SimulatedEvm:
             "transactions": [],
         }
 
-    def add_transaction(self, number, sender, destination=POOL, event=None, recipient=None, successful=True):
+    def add_transaction(self, number, sender, destination=POOL, event=None, recipient=None, successful=True,
+                        payload=b"\xf3\x40\xfa\x01"):
         block = self.blocks[number]
         tx_index = len(block["transactions"])
         tx_hash = digest(number * 1000 + tx_index)
         block["transactions"].append({
-            "hash": tx_hash, "from": sender, "input": b"\xf3\x40\xfa\x01", "to": destination, "value": 0,
+            "hash": tx_hash, "from": sender, "input": payload, "to": destination, "value": 0,
         })
         logs = []
         if event:
@@ -60,6 +64,8 @@ class SimulatedEvm:
             if recipient:
                 data = b"\x00" * 12 + bytes.fromhex(recipient[2:]) + b"\x00" * 64
             topics = [event]
+            if event == WITHDRAWAL:
+                topics.append(digest(0))
             if event == DEPOSIT:
                 leaf = sum(1 for r in self.receipts.values() for log in r["logs"] if log["topics"][0] == DEPOSIT)
                 topics.append(digest(leaf + 1))
@@ -72,6 +78,7 @@ class SimulatedEvm:
             "contractAddress": None, "blockHash": block["hash"], "transactionHash": tx_hash,
             "transactionIndex": tx_index, "gasUsed": 22_000, "effectiveGasPrice": 50, "status": int(successful), "logs": logs,
         }
+        return tx_hash
 
     async def get_block(self, number, full_transactions=False):
         return self.blocks[number]
@@ -122,7 +129,8 @@ class BackendTest(unittest.TestCase):
         try:
             await initialize_schema(connection)
             await connection.execute("INSERT INTO indexed_chains VALUES ($1, $2)", CHAIN_ID, self.indexer.fingerprint)
-            await self.indexer.index_batch(connection, self.evm, {POOL: DENOMINATION}, FIRST_BLOCK, TIP, None)
+            pools = {POOL: DENOMINATION, OTHER_POOL: 2 * DENOMINATION}
+            await self.indexer.index_batch(connection, self.evm, pools, FIRST_BLOCK, TIP, None)
             return await connection.fetchrow(
                 """SELECT count(*) AS transactions, count(*) FILTER (WHERE NOT successful) AS reverted,
                           min(gas_cost_wei)::bigint AS gas_cost
@@ -148,17 +156,16 @@ class BackendTest(unittest.TestCase):
         finally:
             await connection.close()
 
-    def test_indexing_volume_signatures_and_privacy(self):
-        alice, bob, validator = Signer(), Signer(), Signer()
+    def setUp(self):
         self.schema = "confluxia_test_" + uuid4().hex
         parsed = urlsplit(TEST_DATABASE_URL)
         query = "&".join(filter(None, [parsed.query, urlencode({"search_path": self.schema})]))
         self.database_url = urlunsplit(parsed._replace(query=query))
         self.addCleanup(lambda: asyncio.run(self.drop_schema()))
 
-        deployment = Path(__file__).with_name("deployment.json")
+        self.deployment = Path(__file__).with_name("deployment.json")
         self.indexer = Indexer(IndexerSettings(
-            database_url=self.database_url, rpc_url="http://localhost:8545", contracts_file=deployment,
+            database_url=self.database_url, rpc_url="http://localhost:8545", contracts_file=self.deployment,
         ))
         self.evm = SimulatedEvm()
         now = datetime.now(UTC)
@@ -166,6 +173,53 @@ class BackendTest(unittest.TestCase):
             self.evm.add_block(number, now - timedelta(days=2, minutes=DEPOSIT_BLOCK - number))
         self.evm.add_block(TIP - 1, now - timedelta(hours=2))
         self.evm.add_block(TIP, now - timedelta(minutes=2))
+
+    def test_activity_filters(self):
+        caller, recipient = Account.create().address, Account.create().address
+        withdraw = calldata(WITHDRAW, b"", digest(1), digest(2), recipient, caller, 0, 0)
+        self.evm.add_transaction(TIP - 1, caller, payload=withdraw, successful=False)
+        self.evm.add_transaction(TIP, recipient, event=DEPOSIT, payload=calldata("deposit(bytes32)", digest(3)))
+        self.evm.add_transaction(TIP, caller, event=WITHDRAWAL, recipient=recipient, payload=withdraw)
+        proxy = self.evm.add_transaction(TIP, caller, PROXY, event=WITHDRAWAL, recipient=recipient)
+        # A second withdrawal in the same transaction pays a different wallet from a different pool.
+        logs = self.evm.receipts[proxy]["logs"]
+        logs.append({**logs[0], "address": OTHER_POOL, "logIndex": 3,
+                     "data": bytes(12) + bytes.fromhex(caller[2:]) + bytes(64)})
+        asyncio.run(self.provision())
+        config = Settings(database_url=self.database_url, auth_audience="http://testserver",
+                          contracts_file=self.deployment)
+        with TestClient(create_app(config)) as client:
+            def activity(**params):
+                result = client.get("/v1/activity", params=params)
+                self.assertEqual(result.status_code, 200, result.text)
+                return result.json()
+
+            filters = dict(method="withdraw", caller=caller, pool=POOL, recipient=recipient, block_number=TIP)
+            first = activity(**filters, limit=1)
+            item, = first["items"]
+            self.assertEqual(item["tx_hash"], "0x" + proxy.hex())
+            self.assertEqual(client.get("/v1/transactions/" + item["tx_hash"]).json(), item)
+            second = activity(**filters, limit=1, cursor=first["next_cursor"])
+            self.assertIsNone(second["next_cursor"])
+            self.assertEqual(second["items"][0]["arguments"]["_recipient"], recipient.lower())
+            self.assertEqual(len(activity(recipient=recipient)["items"]), 3)
+            self.assertFalse(activity(method="withdraw", block_number=TIP - 1)["items"][0]["successful"])
+            self.assertEqual(len(activity(method="deposit", caller=recipient)["items"]), 1)
+            self.assertEqual(activity(pool=OTHER_POOL, recipient=recipient)["items"], [])
+            self.assertEqual(len(activity(pool=OTHER_POOL, recipient=caller)["items"]), 1)
+            self.assertEqual(activity(method="withdraw", caller=recipient)["items"], [])
+            self.assertEqual(activity(block_number=0)["items"], [])
+            self.assertEqual(activity(pool=POOL, caller=caller), activity(contract=POOL, sender=caller))
+
+            for params in (dict(method="deposit", recipient=recipient), dict(recipient="invalid"),
+                           dict(caller="invalid"), dict(pool="invalid"), dict(block_number=-1),
+                           dict(block_number=2**63), dict(caller=caller, sender=recipient),
+                           dict(pool=POOL, contract=OTHER_POOL)):
+                with self.subTest(params=params):
+                    self.assertEqual(client.get("/v1/activity", params=params).status_code, 422)
+
+    def test_indexing_volume_signatures_and_privacy(self):
+        alice, bob, validator = Signer(), Signer(), Signer()
         self.evm.add_transaction(DEPOSIT_BLOCK, alice.wallet.address, event=DEPOSIT)
         self.evm.add_transaction(TIP - 1, bob.wallet.address, event=DEPOSIT)
         self.evm.add_transaction(TIP, alice.wallet.address, event=DEPOSIT)
@@ -176,7 +230,7 @@ class BackendTest(unittest.TestCase):
 
         config = Settings(
             database_url=self.database_url, auth_audience="http://testserver", validator_hotkeys={validator.hotkey},
-            contracts_file=deployment,
+            contracts_file=self.deployment,
         )
         attachment = "/v1/miner/addresses"
         query_addresses = "/v1/miner/addresses/query"

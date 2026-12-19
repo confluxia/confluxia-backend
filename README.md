@@ -22,96 +22,218 @@ The worker uses the local Bittensor node through `http://nginx/rpc`. Both Ethere
 
 When the indexer reaches the chain tip it reads the pools, relayer manager, staked operators and subnet prices at that finalized block, in one batched request per block, and stores them. The metagraph and subnet hyperparameters refresh every METAGRAPH_BLOCKS blocks, and at once when a linked hotkey registers, leaves or changes UID. The API answers from PostgreSQL, so its traffic does not reach the node. The one exception is `POST /v1/relay/proof`, which simulates the withdrawal to check its proof.
 
-Each response gives the `block_number` and `block_time` it describes. Relay endpoints return 503 if that state is over 120 seconds old. Operators are found through Staked events. An operator whose capacity cannot be read counts as having none.
-
-| Method and path | Access | Response |
-| --- | --- | --- |
-| `GET /v1/status` | Public | Chain, netuid, indexed range, whether the index is synced, and contract addresses |
-| `GET /v1/pools` | Public | Denomination, balance, deposits, withdrawals, unspent notes and latest Merkle root of each pool |
-| `GET /v1/pools/{address}/deposits` | Public | Ordered commitments for rebuilding the Merkle tree |
-| `POST /v1/pools/{address}/spent` | Public | Whether up to 100 `nullifier_hashes` are spent |
-| `GET /v1/manager` | Public | Fee, treasury, accrued fees, pending changes, exit delay, role members and custody. `winding_down` and `subnet_replaced` are null if the manager does not report them |
-| `GET /v1/relayers`, `GET /v1/relayers/{operator}` | Public | Stake, collateral capacity, credited surplus TAO, unlock time, freeze status, relayed withdrawals and fees, and whether each operator is polling for jobs |
-| `GET /v1/subnet` | Public | Alpha prices, weight-setting hyperparameters and neurons by UID |
-| `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
-| `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
-| `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings, recent jobs and traffic volume |
-| `POST /v1/rewards/epoch` | Validator hotkey signature (`validator_weights`) | The inputs of the latest finished epoch, or of `?epoch_block=`. See [Rewards](#rewards) |
-| `POST /v1/validators/weights` | Validator hotkey signature (`validator_weights`) | Weights by hotkey for the latest finished epoch, and the amounts behind them. See [Rewards](#rewards) |
-
-Fields ending in `_wei`, `_rao` and `_shares` are decimal strings. Public responses never link a hotkey to an operator address.
-
-## Activity feed
-
-`GET /v1/volume` returns aggregate windows and a pools map keyed by lowercase contract address. Each pool has the same time windows and decimal wei strings as the aggregate. Pools with no recorded volume are omitted. The indexed_from and indexed_through fields give the available block range.
-
-`GET /v1/index` reports chain_id and the inclusive indexed_from and indexed_through heights. `GET /v1/activity?limit=25` returns the newest transactions and their ordered events. Supply the returned next_cursor as cursor for older pages. Limit ranges from 1 to 100. Filter by sender or contract address. Contract matches direct calls, deployments and emitted logs.
-
-Each item identifies its source as ethereum or native. For native calls tx_hash and tx_index refer to the Substrate extrinsic, native_signer is the signing account and sender is the EVM source. The worker checks top-level EVM.call targets using the parent runtime metadata, matches System.Events by extrinsic index and reads EVM.Log and execution outcomes. Ethereum.transact is handled by the receipt path only. Native gas_used is unknown. Wrapped native calls such as Utility.batch and Proxy.proxy are outside direct-call coverage. Decoded integers and wei amounts are decimal strings. Hex calldata, topics and data are retained even if decoding fails. Feed data comes from public chain activity and does not include private wallet-to-hotkey associations.
+Indexed state snapshots identify their `block_number` and `block_time`. Operations that require fresh relay state return 503 when the required snapshot is at least 120 seconds old. Operators are found through staking events. An operator whose capacity cannot be read counts as having none.
 
 ## API
 
-| Method and path | Access | Response |
+The categories below match [Swagger UI](http://localhost/api/docs). Use the paths as written for FastAPI or add `/api` through nginx. Public reads require no signature. Challenge requests identify the signer, and the corresponding action verifies the signature.
+
+### Service & indexing
+
+| Method and path | Access | Purpose |
 | --- | --- | --- |
-| `GET /health` | Public | API and database connectivity |
-| `GET /v1/volume` | Public | Protocol deposit, withdrawal, and total volume for 1h, 24h, 7d, 30d, and all indexed history |
-| `POST /v1/auth/challenge` | Public | A five-minute, one-use signing challenge for the requested action |
-| `POST /v1/miner/addresses` | Miner hotkey and EVM signatures | The newly attached address or its existing attachment to the same hotkey |
-| `POST /v1/miner/addresses/query` | Miner hotkey signature | The signer's attached addresses, per-address volume, and combined volume |
-| `POST /v1/admin/rewards/challenge`, then `POST /v1/admin/rewards/percent` | EVM signature of a relayer manager admin | Sets the gas reward percentage from 100 to 200. The challenge names the value, so the signature fixes it. `GET /v1/rewards` is public and returns the current value |
-| `GET /v1/validators`, `POST /v1/admin/validators/challenge`, then `POST /v1/admin/validators/change` | Listing is public. Changes need an EVM signature of a relayer manager admin | Adds or removes a validator hotkey with no restart. The challenge names the action and the hotkey. Hotkeys in `VALIDATOR_HOTKEYS` still apply, and only an environment change removes them |
-| `POST /v1/admin/relaying/challenge`, then `POST /v1/admin/relaying/enable` or `/disable` | EVM `personal_sign` signature (`evm_signature`) of a relayer manager admin (`DEFAULT_ADMIN_ROLE`). Hotkeys cannot act as admin | Switches relaying on or off for all miners. Request a challenge with the admin's `evm_address` and `enabled`, sign `message`, and send `challenge_id` and the signature. Disabled means no quotes, polls or acceptances; settled jobs are unaffected |
-| `POST /v1/admin/relaying/mode/challenge`, then `POST /v1/admin/relaying/mode` | EVM signature of a relayer manager admin | `private` sends every withdrawal to the admin's `private_relayer` address. `public` assigns miners' relayers at random, weighted by staked alpha. The default is private |
-| `POST /v1/relay/private/challenge`, then `POST /v1/relay/private/poll` | EVM signature of the private relayer | Its next withdrawal job |
-| `POST /v1/miner/relayer/enable`, `POST /v1/miner/relayer/disable` | Miner hotkey signature (`enable_relayer`, `disable_relayer`) | Turns relaying on or off for every address linked to the hotkey. Returns `hotkey` and `relayer_enabled` |
+| `GET /health` | Public | Check API and database health |
+| `GET /v1/index` | Public | Get the indexed block range |
+| `GET /v1/status` | Public | Check chain and index status |
 
-To authenticate, send `hotkey` and `purpose` to the challenge endpoint. Use `attach_address`, `list_addresses`, or `validator_weights`. Include `evm_address` for `attach_address`. Sign the returned `message` exactly as UTF-8 bytes with the miner's or validator's sr25519 hotkey using `wallet.hotkey.sign(message.encode("utf-8"))`. For an attachment, sign the same message with the EVM account's `personal_sign` method. The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can produce an EIP-191 ECDSA signature. [Bittensor signing documentation](https://guides.learnbittensor.org/keys/btwallet/keypair), [ERC-191 signed data standard](https://eips.ethereum.org/EIPS/eip-191).
+Use `/v1/index` to check the inclusive block range from `indexed_from` to `indexed_through`. Both are null before the first batch. Use `/v1/status` for `synced`, the chain ID and tracked contracts. Its `relays_enabled` field indicates whether a manager is configured. Check `/v1/relay` for current availability.
 
-Send `challenge_id` and `hotkey_signature` to the action endpoint. Attachments also require `evm_signature`. Encode both signatures as `0x`-prefixed hex. Use a fresh challenge for each action. A wallet can belong to one hotkey per chain. When a hotkey leaves the subnet, the indexer deletes its wallet links, web sessions and relayer switch; indexed transactions and past rewards stay. A wallet linked to a hotkey that is not registered can also be moved to another hotkey by linking it again. Linked EVM addresses appear only in responses to signed requests from their miner or a validator. Set `AUTH_AUDIENCE` to the intended API origin for each deployment.
+### Pools & notes
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/pools` | Public | List pools and balances |
+| `GET /v1/pools/{address}/deposits` | Public | List deposit commitments in leaf order |
+| `POST /v1/pools/{address}/spent` | Public | Check whether nullifiers were spent |
+
+Use `start` and `limit` to read up to 2,048 commitments per page. Check `history_complete` before rebuilding the Merkle tree. The spent check accepts up to 100 `nullifier_hashes` and returns booleans in input order.
+
+### Transactions & events
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/activity` | Public | Browse finalized transactions |
+| `GET /v1/transactions/{tx_hash}` | Public | Look up a transaction by hash |
+| `GET /v1/events` | Public | Browse contract events |
+
+Combine these optional filters on `GET /v1/activity`. Address comparisons ignore letter case.
+
+| Parameter | Matches |
+| --- | --- |
+| `method` | Exact function name, such as `deposit` or `withdraw`. These two methods also match indexed pool events from calls through intermediaries. |
+| `caller` | The EVM transaction sender. For a relayed withdrawal this is usually the relayer. |
+| `pool` | Pool contract address. Includes direct calls, deployments and events emitted by the pool. |
+| `recipient` | The withdrawal destination. Supplying it alone implies `method=withdraw`. Combining it with another method returns HTTP 422. |
+| `block_number` | An exact nonnegative block height. |
+
+For example, `GET /v1/activity?method=withdraw&recipient=0x1111111111111111111111111111111111111111&block_number=8658968` returns withdrawals addressed to that wallet in the specified block. Direct calls include reverted attempts, so check `successful` before counting transfers. For indirect calls, the pool and recipient must match the same withdrawal event.
+
+Existing clients can still use `sender` for `caller` and `contract` for `pool`. Filter `/v1/events` by `contract`, event `name` or `operator`. Both feeds take a `limit` from 1 to 100. Pass each feed’s `next_cursor` back as its own `cursor` with the same filters for older pages.
+
+### Analytics
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/volume` | Public | Get volume by pool and time window |
+| `GET /v1/leaderboard` | Public | Rank miners by 24-hour volume |
+| `GET /v1/relay/totals` | Public | Get 24-hour relay totals |
+
+Volume includes aggregate windows and a `pools` map keyed by lowercase contract address. Pools with no recorded volume are omitted. The `period` parameter selects the range of the 24 intervals in `series`, limited to available indexed history. Choose `1h`, `24h` (default), `7d`, `30d` or `all`. Each interval counts distinct transactions with volume events. The response includes all time windows regardless of the period.
+
+Volume and linked-address queries include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
+
+The leaderboard takes a `limit` from 1 to 100 (default 20). Ranking uses the last 24 hours of gross volume. When available, `reward_wei` is the latest finished epoch’s score and `actual_reward_wei` is the allocation calculated from its weight and emission budget. Both can be null. The public rows identify miners by hotkey and UID without listing linked wallets.
+
+### Protocol & subnet
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/manager` | Public | Get relayer manager state |
+| `GET /v1/subnet` | Public | Get subnet and metagraph state |
+| `GET /v1/validators` | Public | Get validator access settings |
+| `GET /v1/rewards` | Public | Get the withdrawal fee reward multiplier |
+
+The manager reports the withdrawal fee, treasury, accrued fees, pending changes, exit delay, roles and custody. The `winding_down` and `subnet_replaced` fields can be null on older deployments. The reward multiplier controls scoring for eligible protocol fees. It does not change the fee charged on withdrawal. See [Rewards](#rewards).
+
+### Relayer directory
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/relayers` | Public | List relayer positions |
+| `GET /v1/relayers/{operator}` | Public | Get a relayer position by operator |
+
+Positions include stake, collateral capacity, claimable TAO, unlock time, freeze status, relay counts, fees and polling status. Amounts in wei, rao and shares are decimal strings. Use the operator’s EVM address for a single position.
+
+### Relayed withdrawals
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/relay` | Public | Check relay availability and fees |
+| `POST /v1/relay/quote` | Public | Reserve a relayer for a withdrawal |
+| `POST /v1/relay/proof` | Quote token | Submit the withdrawal proof |
+| `POST /v1/relay/status` | Quote token | Track the withdrawal job |
+
+Check `GET /v1/relay` before requesting a quote. The `configured` flag indicates a relay manager, `open` is the public miner switch, and `enabled` reflects the selected mode. Check `private_online` separately in private mode. Send the quote’s `token` in the proof and status request bodies. The proof endpoint simulates the call. The relayer broadcasts the withdrawal.
+
+In public mode the service selects an online operator with enough free collateral, weighting the selection by staked alpha. Supply an optional `operator` to request a specific relayer. If that operator is unavailable, the quote fails. In private mode the designated private relayer handles every quote.
+
+### Hotkey authentication
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/auth/challenge` | Hotkey and purpose | Request a single-use hotkey challenge |
+
+Use a fresh challenge for each action. Send `hotkey` and `purpose`, then sign the exact UTF-8 `message` with `wallet.hotkey.sign(message.encode("utf-8"))`. Submit `challenge_id` and `hotkey_signature` within five minutes. For `attach_address` and `relay_poll`, include `evm_address` in the challenge request and supply `evm_signature` over the same message using `personal_sign`. Encode signatures as `0x`-prefixed hex.
+
+| Purpose | Action |
+| --- | --- |
+| `attach_address` | Link a wallet |
+| `list_addresses` | Query linked wallets and their volume |
+| `miner_status` | Read a miner report |
+| `enable_relayer`, `disable_relayer` | Change a miner’s relay participation |
+| `relay_poll` | Poll as a public relayer |
+| `validator_weights` | Fetch weights or epoch inputs with an authorized validator hotkey |
+
+The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can produce an EIP-191 ECDSA signature. Set `AUTH_AUDIENCE` to the intended API origin for each deployment. See the [Bittensor signing documentation](https://guides.learnbittensor.org/keys/btwallet/keypair) and [ERC-191 signed data standard](https://eips.ethereum.org/EIPS/eip-191).
+
+### Miner accounts
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/miner/addresses` | Hotkey + wallet signatures | Link an EVM wallet to a miner |
+| `POST /v1/miner/addresses/query` | Miner hotkey signature | List linked wallets and traffic |
+| `POST /v1/miner/status` | Miner hotkey signature | Get a miner report by hotkey |
+| `POST /v1/miner/relayer/enable` | Miner hotkey signature | Opt a miner into public relaying |
+| `POST /v1/miner/relayer/disable` | Miner hotkey signature | Opt a miner out of public relaying |
+
+A miner can link multiple EVM wallets. Each wallet can belong to one hotkey per chain. When a hotkey leaves the subnet, the indexer deletes its wallet links, web sessions and relayer switch. Indexed transactions and past rewards stay. A wallet linked to an unregistered hotkey can be moved to another hotkey by linking it again.
+
+Public relaying is opt-in per hotkey. Enable it before polling or accepting jobs. Disabling it stops new assignments immediately. Already accepted jobs can still settle and earn rewards. See the [relayer guide](../relayer/README.md).
+
+### Miner wallet sessions
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/miner/evm/challenge` | Wallet address | Request a miner wallet challenge |
+| `POST /v1/miner/evm/status` | Wallet signature | Verify a wallet and open a session |
+| `POST /v1/miner/evm/report` | Bearer session | Read the miner report by session |
+| `POST /v1/miner/evm/logout` | Bearer session | End a miner wallet session |
+
+Sign the wallet challenge with the EVM account. The status response includes `linked`, `registered`, the report when available, and a seven-day `session` with `session_expires_at`. Send `Authorization: Bearer <session>` for report and logout requests.
+
+### Validator epochs
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/validators/weights` | Validator hotkey signature | Get the latest finished epoch's weights |
+| `POST /v1/rewards/epoch` | Validator hotkey signature | Get reward inputs for a finished epoch |
+
+Validator eligibility comes from `VALIDATOR_HOTKEYS` and admin-added hotkeys. Set `VALIDATOR_PERMIT_ACCESS=true` to also accept any hotkey with a validator permit on NETUID.
+
+Both operations require a fresh `validator_weights` challenge. On `POST /v1/rewards/epoch`, pass `epoch_block` as a query parameter to retrieve earlier stored inputs. See [Rewards](#rewards) for the calculation.
+
+### Relayer jobs
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/relay/poll` | Hotkey + operator signatures | Poll for a public relayer job |
+| `POST /v1/relay/private/challenge` | Private relayer address | Request a private relayer challenge |
+| `POST /v1/relay/private/poll` | Private relayer signature | Poll for a private relayer job |
+| `POST /v1/relay/accept` | Operator signature | Accept a job and obtain calldata |
+
+Public relayers use `relay_poll` with a linked operator wallet. Private relayers use their own EVM challenge. Both poll endpoints return a ready job or null. The assigned operator signs the acceptance to receive calldata.
+
+### Administration
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/admin/validators/challenge` | Admin address | Request a validator access challenge |
+| `POST /v1/admin/validators/change` | Admin signature | Add or remove a validator allowlist entry |
+| `POST /v1/admin/rewards/challenge` | Admin address | Request a fee reward challenge |
+| `POST /v1/admin/rewards/percent` | Admin signature | Set the withdrawal fee reward multiplier |
+| `POST /v1/admin/relaying/challenge` | Admin address | Request a public relaying switch challenge |
+| `POST /v1/admin/relaying/enable` | Admin signature | Enable public relaying across miners |
+| `POST /v1/admin/relaying/disable` | Admin signature | Disable public relaying across miners |
+| `POST /v1/admin/relaying/mode/challenge` | Admin address | Request a relay mode challenge |
+| `POST /v1/admin/relaying/mode` | Admin signature | Select public or private relaying |
+
+Request a challenge with the `evm_address` of a relayer manager admin (`DEFAULT_ADMIN_ROLE`) and the intended change. Sign the returned message with that wallet using `personal_sign`. Submit the matching change with `challenge_id` and `evm_signature`. The challenge binds the validator hotkey and action, reward percentage, switch state or mode and private address.
+
+- Validator changes update the database allowlist immediately. Environment-configured hotkeys stay authorized until the environment changes.
+- The reward percentage ranges from 100 to 200. It applies to the withdrawal fee component of the score.
+- The public switch affects all miners. It does not disable private relaying. Private mode requires a `private_relayer` address.
 
 ## Indexing and volume
+
+Each activity item identifies its source as ethereum or native. For native calls tx_hash and tx_index refer to the Substrate extrinsic, native_signer is the signing account and sender is the EVM source. The worker checks top-level EVM.call targets using the parent runtime metadata, matches System.Events by extrinsic index and reads EVM.Log and execution outcomes. Ethereum.transact is handled by the receipt path only. Native gas_used is unknown. Wrapped native calls such as Utility.batch and Proxy.proxy are outside direct-call coverage. Decoded integers and wei amounts are decimal strings. Hex calldata, topics and data are retained even if decoding fails. Feed data comes from public chain activity and does not include private wallet-to-hotkey associations.
 
 The worker stores direct mined transactions, including reverted calls, and logs emitted by tracked contracts, including events emitted through intermediary contracts. Standard EVM JSON-RPC exposes mined blocks, receipts, and logs. Read-only RPC calls, pending transactions, and internal calls that emit no logs fall outside that coverage. The database stores transaction metadata, calldata, selectors and decoded arguments. Each batch commits atomically, and canonical-chain checks remove orphaned blocks and their transactions, logs, and volume after a reorg. [Ethereum JSON-RPC reference](https://ethereum.org/developers/docs/apis/json-rpc/).
 
 Each successful deposit and withdrawal contributes its pool's gross denomination once. Totals include both legs. Deposits are attributed to the transaction sender, and withdrawals to the event's recipient. That attribution applies to indexed activity from before and after the address was attached. Amounts are decimal strings in EVM wei, with `10^18` wei per TAO.
 
-Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PERMIT_ACCESS=true` to also accept any hotkey with a validator permit on NETUID.
-
 ## Rewards
 
-`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. Each miner is owed, in TAO:
+`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. The validator input endpoint includes wallet links and transactions. An authorized validator can recalculate the result with `confluxia-validator --check`. The backend and validator use matching copies of `scoring.py`.
 
-**Payout:** the gas, fee and relaying amounts make up a miner's score. Miners share all protocol fees collected in the epoch, from every user, in proportion to their scores, capped at the miner emission. The owner takes the rest. Fees of an epoch with no scoring miner are not carried over.
+Each miner’s score (`owed_wei`) is the sum of three components.
 
-Validators read each epoch's inputs from `POST /v1/rewards/epoch` (add `?epoch_block=` for an earlier one), signed like `/v1/validators/weights`. The inputs include every miner's linked EVM wallets and their transactions, so they are not public. A validator can recalculate with `confluxia-validator --check`. `confluxia/scoring.py` is identical to the validator's copy.
+- **Gas reward** covers the full recorded gas cost of eligible direct pool deposits and withdrawals sent by linked wallets.
+- **Fee reward** equals the protocol fees on withdrawals to linked wallets multiplied by `fee_reward_percent / 100`. The default is `FEE_REWARD_PERCENT` (150).
+- **Relay reward** equals `gas of finalized relays * RELAY_REWARD_PERCENT / 100 * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is valued at the current spot price. Frozen, paused or unregistered operators and relays to the miner’s own linked wallets earn nothing.
 
-- **Gas reward:** the gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at 100%.
-- **Fee reward:** `fee * rate / 100`. The fee is the protocol fee of the miner's own withdrawals, so bigger pools pay more. A relayer manager admin sets the rate from 100 to 200. It defaults to `FEE_REWARD_PERCENT` (150).
-- **Fees:** protocol fees are tracked (`traffic_fees_wei`) but earn nothing for now.
-- **Relaying:** `gas of finalized relays * RELAY_REWARD_PERCENT * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is the operator's alpha at the current spot price. Frozen, paused or unregistered operators and relays to the miner's own linked wallets earn nothing.
-- **Total:** gas reward plus relaying.
+Registered miners share the protocol fees collected from all users during the epoch in proportion to their scores, capped at the miner emission. Fees from epochs without scoring miners do not carry over.
 
-A miner can link any number of EVM addresses (1:N). Each address belongs to one hotkey.
+The relay reward defaults to 120% of eligible gas costs at a stake of 100 TAO or more. Private relayer jobs earn no relay reward. Relay fees paid to another miner and unmeasured gas for native EVM calls are excluded from the score.
 
-Relaying is opt-in per hotkey: until the miner calls `POST /v1/miner/relayer/enable`, `relay/poll` and `relay/accept` answer 403 and `relay/quote` never picks its addresses. Disabling stops new assignments at once. Jobs already accepted can still settle and be rewarded. A relayer manager admin can also switch relaying off for all miners. These rules apply in public mode, where `relay/quote` picks among online relayers with enough free collateral, with a chance in proportion to their staked alpha. In private mode the on/off switch does not apply and every quote goes to the private relayer, miners get no jobs and no one earns relay rewards. See the [relayer](../relayer/README.md). `relay/quote` takes an optional `operator` to use a relayer the user chose. If that relayer cannot take the job, the quote fails and no other is picked.
+Each miner's weight is its share of the capped fee pool divided by the epoch's miner emission. The subnet owner receives the remaining weight. The miner reports from `POST /v1/miner/status` and `POST /v1/miner/evm/status` also show scores for the epoch in progress, starting after the last epoch block.
 
-The relaying percentage defaults to 120 and the full stake to 100 TAO. Relay fees that traffic makers pay are excluded: they go to another miner, so anyone with two hotkeys could collect a reward on them for free. Gas of native EVM calls is unknown and earns nothing.
-
-A weight is the amount owed divided by the subnet's miner emission over the same epoch. The rest goes to the subnet owner's UID, where Bittensor burns or recycles it. If emission is too small, every miner gets the same fraction. `POST /v1/miner/status` and `POST /v1/miner/evm/status` report the epoch in progress: everything after the last epoch's block.
-
-The endpoint answers 503 while the index is behind, or if the epoch, owner or miner emission cannot be read. The [validator](../validator/README.md) commits the weights.
-
-Reports include `as_of` and `indexed_through` so clients can check backfill progress and freshness. Windows use UTC block timestamps relative to `as_of`. The default extra delay is zero blocks. A new index reports `indexed_through: null` until its first batch commits.
+The latest epoch endpoints can return 503 if the index is behind or the epoch, owner or miner emission cannot be read. The [validator](../validator/README.md) commits the weights.
 
 ## Verify
 
-The integration test exercises indexing, reorg recovery, signed requests, and wallet privacy against PostgreSQL with a simulated EVM. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database whose user can create schemas, then run from `backend/`.
+The API documentation tests check that every endpoint has one category and that the README matches OpenAPI. They run without a database. The integration suite exercises indexing, reorg recovery, signed requests, and wallet privacy against PostgreSQL with a simulated EVM. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database whose user can create schemas, then run from `backend/`.
 
 ```sh
 python -m pip install -r requirements.txt httpx
 python -m unittest discover -s tests -v
 ```
-
-The optional period query parameter on `GET /v1/volume` selects 1h, 24h (default), 7d, 30d or all for the series field. Its 24 intervals cover the selected period within available indexed history. Each interval includes deposit and withdrawal amounts in wei and the number of distinct transactions with volume events.
-
-`GET /v1/leaderboard?limit=20` returns the top 1–100 active linked miners by gross volume over the previous 24 hours. Each public row contains only the full SS58 hotkey in hotkey and a decimal volume_wei string. Only validators can read the hotkey-to-wallet mapping, through `POST /v1/rewards/epoch`.
