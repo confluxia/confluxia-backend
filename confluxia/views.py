@@ -59,7 +59,7 @@ async def scores_at(db, cfg, market, block, start_block) -> dict[str, dict]:
 
 
 async def epoch_inputs(db, cfg) -> dict:
-    """The public inputs of the latest finished epoch's rewards.
+    """The inputs of the latest finished epoch's rewards.
 
     They are collected once and stored, so that everyone calculates from the same ones.
     """
@@ -95,7 +95,7 @@ async def epoch_inputs(db, cfg) -> dict:
 
 
 async def epoch_weights(db, cfg) -> dict:
-    """Weights for the subnet's latest finished epoch, calculated from its public inputs.
+    """Weights for the subnet's latest finished epoch, calculated from its inputs.
 
     The leaderboard shows them, and validators that do not calculate their own submit them.
     """
@@ -377,9 +377,11 @@ def register(app, connection, settings):
             "recent_jobs": [{**job, "tx": hex_string(job["tx"])} for job in jobs],
         }
 
-    @app.get("/v1/rewards/epoch")
-    async def rewards_epoch(db=Db, cfg=Config, epoch_block: int | None = None):
-        """What the latest finished epoch, or an earlier stored one, is calculated from. Public, so anyone can check it."""
+    @app.post("/v1/rewards/epoch")
+    async def rewards_epoch(body: SignedChallenge, db=Db, cfg=Config, epoch_block: int | None = None):
+        """What the latest finished epoch, or an earlier stored one, is calculated from. Validators only:
+        it ties every miner's hotkey to its linked wallets and their transactions."""
+        await consume_challenge(db, cfg, "validator_weights", body)
         if epoch_block is None:
             return await epoch_inputs(db, cfg)
         data = await db.fetchval("SELECT data FROM epoch_inputs WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3",

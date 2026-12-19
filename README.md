@@ -36,6 +36,7 @@ Each response gives the `block_number` and `block_time` it describes. Relay endp
 | `GET /v1/events` | Public | Every pool and manager event. Filter by `contract`, `name` or `operator` |
 | `GET /v1/transactions/{hash}` | Public | One finalized transaction and its events |
 | `POST /v1/miner/status` | Miner hotkey signature (`miner_status`) | The signer's neuron, linked operators, free collateral, relay earnings, recent jobs and traffic volume |
+| `POST /v1/rewards/epoch` | Validator hotkey signature (`validator_weights`) | The inputs of the latest finished epoch, or of `?epoch_block=`. See [Rewards](#rewards) |
 | `POST /v1/validators/weights` | Validator hotkey signature (`validator_weights`) | Weights by hotkey for the latest finished epoch, and the amounts behind them. See [Rewards](#rewards) |
 
 Fields ending in `_wei`, `_rao` and `_shares` are decimal strings. Public responses never link a hotkey to an operator address.
@@ -66,7 +67,7 @@ Each item identifies its source as ethereum or native. For native calls tx_hash 
 
 To authenticate, send `hotkey` and `purpose` to the challenge endpoint. Use `attach_address`, `list_addresses`, or `validator_weights`. Include `evm_address` for `attach_address`. Sign the returned `message` exactly as UTF-8 bytes with the miner's or validator's sr25519 hotkey using `wallet.hotkey.sign(message.encode("utf-8"))`. For an attachment, sign the same message with the EVM account's `personal_sign` method. The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can produce an EIP-191 ECDSA signature. [Bittensor signing documentation](https://guides.learnbittensor.org/keys/btwallet/keypair), [ERC-191 signed data standard](https://eips.ethereum.org/EIPS/eip-191).
 
-Send `challenge_id` and `hotkey_signature` to the action endpoint. Attachments also require `evm_signature`. Encode both signatures as `0x`-prefixed hex. Use a fresh challenge for each action. A wallet can belong to one hotkey per chain. When a hotkey leaves the subnet, the indexer deletes its wallet links, web sessions and relayer switch; indexed transactions and past rewards stay. A wallet linked to a hotkey that is not registered can also be moved to another hotkey by linking it again. Linked EVM addresses appear only in responses to their miner's signed requests. Set `AUTH_AUDIENCE` to the intended API origin for each deployment.
+Send `challenge_id` and `hotkey_signature` to the action endpoint. Attachments also require `evm_signature`. Encode both signatures as `0x`-prefixed hex. Use a fresh challenge for each action. A wallet can belong to one hotkey per chain. When a hotkey leaves the subnet, the indexer deletes its wallet links, web sessions and relayer switch; indexed transactions and past rewards stay. A wallet linked to a hotkey that is not registered can also be moved to another hotkey by linking it again. Linked EVM addresses appear only in responses to signed requests from their miner or a validator. Set `AUTH_AUDIENCE` to the intended API origin for each deployment.
 
 ## Indexing and volume
 
@@ -82,7 +83,7 @@ Validator eligibility is managed through `VALIDATOR_HOTKEYS`. Set `VALIDATOR_PER
 
 **Payout:** the gas, fee and relaying amounts make up a miner's score. Miners share all protocol fees collected in the epoch, from every user, in proportion to their scores, capped at the miner emission. The owner takes the rest. Fees of an epoch with no scoring miner are not carried over.
 
-Each epoch's inputs are public at `GET /v1/rewards/epoch` (add `?epoch_block=` for an earlier one). They include every miner's linked EVM wallets, so **linking a wallet makes its tie to the hotkey public**. Anyone can recalculate with `confluxia-validator --check`. `confluxia/scoring.py` is identical to the validator's copy.
+Validators read each epoch's inputs from `POST /v1/rewards/epoch` (add `?epoch_block=` for an earlier one), signed like `/v1/validators/weights`. The inputs include every miner's linked EVM wallets and their transactions, so they are not public. A validator can recalculate with `confluxia-validator --check`. `confluxia/scoring.py` is identical to the validator's copy.
 
 - **Gas reward:** the gas of direct pool deposits and withdrawals sent by the miner's linked wallets, at 100%.
 - **Fee reward:** `fee * rate / 100`. The fee is the protocol fee of the miner's own withdrawals, so bigger pools pay more. A relayer manager admin sets the rate from 100 to 200. It defaults to `FEE_REWARD_PERCENT` (150).
@@ -113,4 +114,4 @@ python -m unittest discover -s tests -v
 
 The optional period query parameter on `GET /v1/volume` selects 1h, 24h (default), 7d, 30d or all for the series field. Its 24 intervals cover the selected period within available indexed history. Each interval includes deposit and withdrawal amounts in wei and the number of distinct transactions with volume events.
 
-`GET /v1/leaderboard?limit=20` returns the top 1–100 active linked miners by gross volume over the previous 24 hours. Each public row contains only the full SS58 hotkey in hotkey and a decimal volume_wei string. The hotkey-to-wallet mapping is public through `GET /v1/rewards/epoch`, so that rewards can be checked.
+`GET /v1/leaderboard?limit=20` returns the top 1–100 active linked miners by gross volume over the previous 24 hours. Each public row contains only the full SS58 hotkey in hotkey and a decimal volume_wei string. Only validators can read the hotkey-to-wallet mapping, through `POST /v1/rewards/epoch`.

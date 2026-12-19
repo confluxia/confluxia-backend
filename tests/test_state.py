@@ -446,10 +446,13 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found.keys(), {self.miner.hotkey, self.validator.hotkey})
         self.assertAlmostEqual(found[self.miner.hotkey], 0.4)
         self.assertAlmostEqual(found[self.validator.hotkey], 0.6)
-        # Anyone can read the inputs and reach the same scores, without signing in.
+        # A validator can read the inputs and reach the same scores. Nobody else can.
         with self.client(validator_hotkeys={self.validator.hotkey}) as client:
-            inputs = client.get("/v1/rewards/epoch").json()
-            self.assertEqual(client.get("/v1/rewards/epoch?epoch_block=1").status_code, 404)
+            self.assertEqual(client.get("/v1/rewards/epoch").status_code, 405)
+            self.assertEqual(client.post("/v1/rewards/epoch").status_code, 422)
+            inputs = client.post("/v1/rewards/epoch", json=self.validator.proof(client, "validator_weights")).json()
+            proof = self.validator.proof(client, "validator_weights")
+            self.assertEqual(client.post("/v1/rewards/epoch?epoch_block=1", json=proof).status_code, 404)
         self.assertEqual({k: str(v["owed_wei"]) for k, v in score(inputs).items()},
                          {row["hotkey"]: row["owed_wei"] for row in first["scores"]})
         copy = Path(__file__).parents[2] / "validator" / "confluxia_validator" / "scoring.py"

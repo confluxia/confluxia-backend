@@ -9,7 +9,7 @@ Total paid:  all protocol fees that RelayerManager collected in the epoch, from 
              than the miner emission. Each miner gets that total * its score / all scores. The owner gets
              the rest of the emission. Fees of an epoch in which nobody scores are not carried over.
 
-Everything here works on the public inputs of one epoch (GET /api/v1/rewards/epoch), so anyone can
+Everything here works on the inputs of one epoch (POST /api/v1/rewards/epoch), so a validator can
 repeat it. The backend and the validator carry identical copies of this file.
 
 Only money that leaves the miner counts. Relay fees paid by a miner are left out because they go to
