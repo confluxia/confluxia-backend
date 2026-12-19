@@ -26,6 +26,19 @@ from .stats import (
 )
 
 
+# The groups of the API docs, in the order they are listed. Every route belongs to one.
+API_TAGS = [
+    {"name": "System", "description": "Health and indexing state."},
+    {"name": "Pools", "description": "Pool balances, deposits and spent notes."},
+    {"name": "Activity", "description": "Volume, transactions, events and the leaderboard."},
+    {"name": "Chain state", "description": "Indexed state of the fee manager, relayers and subnet."},
+    {"name": "Miners", "description": "Linking wallets and reading a miner's own report."},
+    {"name": "Validators", "description": "Weights and reward inputs, for validator hotkeys only."},
+    {"name": "Relay", "description": "Relayed withdrawals, for users and relayers."},
+    {"name": "Admin", "description": "Settings. Changes need a relayer manager admin's signature."},
+]
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -38,7 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.pool = pool
             yield
 
-    app = FastAPI(title="Confluxia API", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Confluxia API", version="1.0.0", lifespan=lifespan, openapi_tags=API_TAGS)
 
     async def acquire_connection(request: Request):
         async with request.app.state.pool.acquire() as connection:
@@ -54,12 +67,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    @app.get("/health")
+    @app.get("/health", tags=["System"])
     async def health(connection: Annotated[asyncpg.Connection, Depends(acquire_connection)]):
         await connection.fetchval("SELECT 1")
         return {"status": "ok"}
 
-    @app.get("/v1/index")
+    @app.get("/v1/index", tags=["System"])
     async def coverage(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -70,7 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"chain_id": config.chain_id, **row}
 
-    @app.get("/v1/pools/{address}/deposits")
+    @app.get("/v1/pools/{address}/deposits", tags=["Pools"])
     async def deposits(
         address: EvmAddress,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -89,7 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return [dict(row) for row in rows]
 
-    @app.get("/v1/activity")
+    @app.get("/v1/activity", tags=["Activity"])
     async def activity(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -100,7 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         return await activity_page(connection, config.chain_id, limit, cursor, contract, sender)
 
-    @app.get("/v1/volume")
+    @app.get("/v1/volume", tags=["Activity"])
     async def volume(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -109,7 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             return await public_volume(connection, await snapshot(connection, config.chain_id), period)
 
-    @app.get("/v1/leaderboard")
+    @app.get("/v1/leaderboard", tags=["Activity"])
     async def leaderboard(
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
         config: Annotated[Settings, Depends(get_settings)],
@@ -142,7 +155,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "actual_reward_wei": str(paid.get(row["hotkey"], 0)) if epoch else None} for row in rows
         ]}
 
-    @app.post("/v1/auth/challenge")
+    @app.post("/v1/auth/challenge", tags=["Miners"])
     async def challenge(
         body: ChallengeRequest,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -159,7 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(409, "EVM address is already linked to another hotkey")
         return await issue_challenge(connection, config, body)
 
-    @app.post("/v1/miner/addresses")
+    @app.post("/v1/miner/addresses", tags=["Miners"])
     async def attach(
         body: SignedAttachment,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
@@ -187,7 +200,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "EVM address is already attached")
         return AttachedAddress(**row)
 
-    @app.post("/v1/miner/addresses/query")
+    @app.post("/v1/miner/addresses/query", tags=["Miners"])
     async def addresses(
         body: SignedChallenge,
         connection: Annotated[asyncpg.Connection, Depends(acquire_connection)],
