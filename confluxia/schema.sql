@@ -256,6 +256,12 @@ CREATE TABLE IF NOT EXISTS epoch_neurons (
     PRIMARY KEY (chain_id, netuid, epoch_block, hotkey)
 );
 
+-- Emission is incentive plus dividends, so the miners' part needs both and the alpha that all miners shared.
+-- miner_share is the fraction of the subnet's alpha that miners got. Null in epochs recorded before these.
+ALTER TABLE epoch_neurons ADD COLUMN IF NOT EXISTS dividends integer,
+    ADD COLUMN IF NOT EXISTS miner_share double precision,
+    ADD COLUMN IF NOT EXISTS miner_pool_rao numeric(78,0);
+
 -- Read-only web sessions of admins for the miner analytics. Only a hash of the token is stored.
 CREATE TABLE IF NOT EXISTS admin_sessions (
     token_hash bytea PRIMARY KEY,

@@ -309,11 +309,16 @@ class StateReader:
                 [(self.chain_id, name, block, block_time, json.dumps(data)) for name, data in states.items()],
             )
             if record:
+                share = None if result[split] is None else result[split][0][4] / (2**64 - 1)
+                issued, length = market["alpha_out_emission_rao"], epoch["epoch_blocks"]
+                pool = (None if None in (share, issued) or not length
+                        else issued * length * result[split][0][4] // (2**64 - 1))
                 await connection.executemany(
                     """INSERT INTO epoch_neurons (chain_id, netuid, epoch_block, hotkey, uid, coldkey, incentive,
-                           emission_rao, alpha_price_wei) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING""",
+                           emission_rao, alpha_price_wei, dividends, miner_share, miner_pool_rao)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING""",
                     [(self.chain_id, self.netuid, closed, n["hotkey"], n["uid"], n["coldkey"], n["incentive"], int(n["emission_rao"]),
-                      market["alpha_price_wei"]) for n in states["metagraph"]["neurons"]])
+                      market["alpha_price_wei"], n["dividends"], share, pool) for n in states["metagraph"]["neurons"]])
             await connection.execute("DELETE FROM operator_state WHERE chain_id=$1", self.chain_id)
             await connection.copy_records_to_table("operator_state", records=positions)
 

@@ -568,6 +568,8 @@ class AnalyticsEpoch(Shape):
     protocol_fees_wei: str | None
     alpha_price_wei: str | None
     alpha_price_block: int | None
+    miner_share: float | None
+    miner_alpha_rao: str | None
     deposit_wei: str
     withdrawal_wei: str
     miners: list[AnalyticsMiner]

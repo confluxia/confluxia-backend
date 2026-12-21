@@ -37,6 +37,20 @@ def results(inputs: dict | None, stored: dict | None) -> tuple[dict, dict] | tup
     return None, None
 
 
+def miner_alpha(chain: dict, pool: int | None) -> dict[str, int]:
+    """Alpha in rao that each hotkey got as a miner, without validator dividends. Empty if the pool is unknown.
+
+    A neuron without dividends got exactly its emission. Neurons with dividends share the rest of the miners'
+    pool by incentive, as do all of them in epochs that stored no dividends.
+    """
+    if pool is None:
+        return {}
+    exact = {h: int(n["emission_rao"]) for h, n in chain.items() if n["dividends"] == 0}
+    mixed = {h: n["incentive"] for h, n in chain.items() if h not in exact}
+    whole, rest = sum(mixed.values()), max(0, pool - sum(exact.values()))
+    return {**exact, **{h: rest * incentive // whole if whole else 0 for h, incentive in mixed.items()}}
+
+
 async def report(db, cfg, count: int) -> dict:
     """The latest `count` epochs, newest first, the one in progress included.
 
@@ -109,6 +123,12 @@ async def report(db, cfg, count: int) -> dict:
                 if row["is_deposit"]:
                     pools[hotkey][row["pool"]] += int(row["amount"])
 
+        # The alpha that all miners shared. Epochs recorded without it take it from the budget they were scored with.
+        pool = next((int(n["miner_pool_rao"]) for n in chain.values() if n["miner_pool_rao"] is not None), None)
+        if pool is None and used and int(used["alpha_price_wei"]):
+            pool = int(used["miner_emission_epoch_wei"]) * 10**9 // int(used["alpha_price_wei"])
+        share = next((n["miner_share"] for n in chain.values() if n["miner_share"] is not None), None)
+        earned = miner_alpha(chain, pool)
         hotkeys = set(owners.values()) | set(volume) | set(scores or {}) | set(weights or {})
         hotkeys |= {h for h, n in chain.items() if n["incentive"]}
         miners = []
@@ -132,8 +152,8 @@ async def report(db, cfg, count: int) -> dict:
                 "payout_wei": None if paid is None else str(paid.get(hotkey, 0)),
                 "weight": None if weights is None else weights.get(hotkey, 0),
                 "incentive": neuron["incentive"] / 65535 if neuron else None,
-                "alpha_rao": str(int(neuron["emission_rao"])) if neuron else None,
-                "alpha_value_wei": str(int(neuron["emission_rao"]) * int(price) // 10**9) if price else None,
+                "alpha_rao": str(earned[hotkey]) if hotkey in earned else None,
+                "alpha_value_wei": str(earned[hotkey] * int(price) // 10**9) if price and hotkey in earned else None,
             })
         pot = fee_pot(used) if used else weighed.get(block, {}).get("protocol_fees_wei")
         epochs.append({
@@ -144,6 +164,7 @@ async def report(db, cfg, count: int) -> dict:
             # The price that valued stake when this epoch was scored, and the block it was read at.
             "alpha_price_wei": used["alpha_price_wei"] if used else None,
             "alpha_price_block": used.get("alpha_price_block") if used else None,
+            "miner_share": share, "miner_alpha_rao": None if pool is None else str(pool),
             **{k: str(v) for k, v in total.items()}, "miners": miners,
         })
     return {"netuid": cfg.netuid, "epoch_blocks": length, "indexed_through": tip,

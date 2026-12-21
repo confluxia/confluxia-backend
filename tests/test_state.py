@@ -278,7 +278,9 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             # Never recorded is null, not zero.
             self.assertEqual((miner["score_wei"], miner["alpha_rao"], miner["weight"]), (None, None, None))
             miner = next(m for m in last["miners"] if m["hotkey"] == self.miner.hotkey)
-            self.assertEqual((miner["alpha_rao"], miner["incentive"], miner["deposit_wei"]), ("8", 7 / 65535, "0"))
+            # Half of 15 blocks' alpha, split evenly by two neurons that also get dividends.
+            self.assertEqual((miner["alpha_rao"], miner["incentive"], miner["deposit_wei"]), ("3749999999", 7 / 65535, "0"))
+            self.assertEqual((round(last["miner_share"], 6), last["miner_alpha_rao"]), (0.5, "7499999999"))
             self.assertEqual((miner["coldkey"][0], miner["evm_addresses"]), ("5", [self.operator]))
             miner = next(m for m in earlier["miners"] if m["hotkey"] == self.miner.hotkey)
             self.assertEqual(miner["deposit_pools"], {POOL: "20"})
