@@ -85,7 +85,7 @@ async def epoch_inputs(db, cfg) -> dict:
                                           int(market["alpha_price_wei"] or 0), epoch, epoch - length)
         data = json.dumps({
             "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "epoch_blocks": length,
-            "epoch_number": epoch // length, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
+            "epoch_number": epoch // length, "alpha_price_block": market["block_number"], "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
             "registered": registered, **inputs,
         })
         await db.execute("INSERT INTO epoch_inputs VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", *key, data)

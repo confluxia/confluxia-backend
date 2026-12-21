@@ -242,6 +242,60 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post("/v1/miner/evm/status", json={
                 "challenge_id": forged["challenge_id"], "evm_signature": "0x" + bytes(wrong.signature).hex()}).status_code, 401)
 
+    async def test_admin_analytics(self):
+        await self.db.execute("""INSERT INTO volume_events
+            SELECT chain_id, tx_hash, log_index, now(), $1, true, 10 FROM contract_logs WHERE event_name='Deposit'""",
+                              self.operator)
+        # The epoch of blocks 6 to 20 is the last one, and block 2 belongs to the one before it.
+        await self.refresh(Node(self.answers, epoch=20, tempo=15), 2)
+        stored = await self.db.fetch("SELECT epoch_block, hotkey, incentive, emission_rao FROM epoch_neurons")
+        self.assertEqual({(r["epoch_block"], r["incentive"], int(r["emission_rao"])) for r in stored}, {(20, 7, 8)})
+        self.assertEqual(len(stored), 2)
+        admin, other = Signer(), Signer()
+        await self.db.execute("""UPDATE chain_state SET data = jsonb_set(data, '{admins}', to_jsonb(ARRAY[$1::text]))
+            WHERE name='manager'""", admin.wallet.address.lower())
+        base = "/v1/admin/analytics/"
+        with self.client() as client:
+            def open_session(who):
+                challenge = client.post(base + "challenge", json={"evm_address": who.wallet.address})
+                if challenge.status_code != 200:
+                    return challenge
+                signed = who.wallet.sign_message(encode_defunct(text=challenge.json()["message"]))
+                return client.post(base + "session", json={
+                    "challenge_id": challenge.json()["challenge_id"],
+                    "evm_signature": "0x" + bytes(signed.signature).hex()})
+
+            self.assertEqual(open_session(other).status_code, 403)
+            headers = {"Authorization": "Bearer " + open_session(admin).json()["session"]}
+            self.assertEqual(client.post(base + "report").status_code, 401)
+            answer = client.post(base + "report", headers=headers)
+            self.assertEqual(answer.status_code, 200)
+            running, last, earlier = answer.json()["epochs"]
+            self.assertEqual((running["epoch_block"], running["in_progress"], last["epoch_block"]), (35, True, 20))
+            self.assertEqual((earlier["epoch_block"], earlier["partial"], earlier["deposit_wei"]), (5, True, "20"))
+            miner = next(m for m in earlier["miners"] if m["hotkey"] == self.miner.hotkey)
+            self.assertEqual((miner["deposit_wei"], miner["deposits"]), ("20", 2))
+            # Never recorded is null, not zero.
+            self.assertEqual((miner["score_wei"], miner["alpha_rao"], miner["weight"]), (None, None, None))
+            miner = next(m for m in last["miners"] if m["hotkey"] == self.miner.hotkey)
+            self.assertEqual((miner["alpha_rao"], miner["incentive"], miner["deposit_wei"]), ("8", 7 / 65535, "0"))
+            self.assertEqual((miner["coldkey"][0], miner["evm_addresses"]), ("5", [self.operator]))
+            miner = next(m for m in earlier["miners"] if m["hotkey"] == self.miner.hotkey)
+            self.assertEqual(miner["deposit_pools"], {POOL: "20"})
+            # Not scored yet, so no price. Scoring stores the price with its block.
+            self.assertEqual((last["alpha_price_wei"], last["alpha_price_block"]), (None, None))
+            await self.db.execute("INSERT INTO epoch_inputs VALUES ($1, $2, 20, $3)", CHAIN, NETUID, json.dumps({
+                "links": {}, "traffic": [], "fees": [], "relays": [], "protocol_fees": [], "registered": [],
+                "owner_hotkey": self.validator.hotkey, "miner_emission_epoch_wei": "1", "alpha_price_wei": "123",
+                "alpha_price_block": 21, "fee_percent": 150, "relay_percent": 120, "full_stake_wei": "1"}))
+            scored = client.post(base + "report", headers=headers).json()["epochs"][1]
+            self.assertEqual((scored["alpha_price_wei"], scored["alpha_price_block"]), ("123", 21))
+
+            await self.db.execute("UPDATE chain_state SET data = jsonb_set(data, '{admins}', '[]') WHERE name='manager'")
+            self.assertEqual(client.post(base + "report", headers=headers).status_code, 403)
+            self.assertEqual(client.post(base + "logout", headers=headers).status_code, 200)
+            self.assertEqual(client.post(base + "report", headers=headers).status_code, 401)
+
     async def test_registration_shows_before_the_next_full_read(self):
         registered = False
 

@@ -12,6 +12,7 @@ import sr25519
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from scalecodec.utils.ss58 import ss58_encode
 
 from confluxia.abi import calldata
@@ -20,6 +21,28 @@ from confluxia.config import IndexerSettings, Settings
 from confluxia.db import initialize_schema
 from confluxia.indexer import DEPOSIT, WITHDRAWAL, Indexer
 from confluxia.relay import WITHDRAW
+from confluxia.schemas import RESPONSES
+
+# Every successful answer in any test must have the shape that the API docs show.
+CHECKED = set()
+send = TestClient.send
+
+
+def checked_send(client, request, **options):
+    response = send(client, request, **options)
+    parts = request.url.path.split("/")
+    for route, shape in RESPONSES.items():
+        method, path = route.split(" ")
+        pattern = path.split("/")
+        if (response.status_code == 200 and method == request.method and len(pattern) == len(parts)
+                and all(a == b or a.startswith("{") for a, b in zip(pattern, parts))):
+            TypeAdapter(shape).validate_json(response.content)
+            CHECKED.add(route)
+            break
+    return response
+
+
+TestClient.send = checked_send
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 POOL = "0xd65cf68d25d5885c74a016ab12eb3c1956437d7d"

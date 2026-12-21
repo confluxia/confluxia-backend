@@ -196,6 +196,12 @@ Public relayers use `relay_poll` with a linked operator wallet. Private relayers
 | `POST /v1/admin/relaying/disable` | Admin signature | Disable public relaying across miners |
 | `POST /v1/admin/relaying/mode/challenge` | Admin address | Request a relay mode challenge |
 | `POST /v1/admin/relaying/mode` | Admin signature | Select public or private relaying |
+| `POST /v1/admin/analytics/challenge` | Admin address | Request a miner analytics challenge |
+| `POST /v1/admin/analytics/session` | Admin signature | Open a 12-hour read-only session |
+| `POST /v1/admin/analytics/report` | Admin session | Read miner analytics by epoch |
+| `POST /v1/admin/analytics/logout` | Admin session | End the session |
+
+The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. Chain incentive and alpha are recorded by the indexer from the time it runs this version. A null value was never recorded.
 
 Request a challenge with the `evm_address` of a relayer manager admin (`DEFAULT_ADMIN_ROLE`) and the intended change. Sign the returned message with that wallet using `personal_sign`. Submit the matching change with `challenge_id` and `evm_signature`. The challenge binds the validator hotkey and action, reward percentage, switch state or mode and private address.
 

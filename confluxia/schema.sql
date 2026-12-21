@@ -241,3 +241,25 @@ ALTER TABLE relay_settings
     ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'private' CHECK (mode IN ('private', 'public')),
     ADD COLUMN IF NOT EXISTS private_relayer text;
 DROP VIEW IF EXISTS relayed_withdrawals;
+
+-- Each neuron's chain results for one epoch, stored by the indexer. The chain keeps only the latest ones.
+CREATE TABLE IF NOT EXISTS epoch_neurons (
+    chain_id bigint NOT NULL,
+    netuid integer NOT NULL,
+    epoch_block bigint NOT NULL,
+    hotkey text NOT NULL,
+    uid integer NOT NULL,
+    coldkey text,
+    incentive integer NOT NULL,
+    emission_rao numeric(78,0) NOT NULL,
+    alpha_price_wei numeric(78,0),
+    PRIMARY KEY (chain_id, netuid, epoch_block, hotkey)
+);
+
+-- Read-only web sessions of admins for the miner analytics. Only a hash of the token is stored.
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash bytea PRIMARY KEY,
+    chain_id bigint NOT NULL,
+    evm_address text NOT NULL,
+    expires_at timestamptz NOT NULL
+);

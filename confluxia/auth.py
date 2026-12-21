@@ -16,7 +16,7 @@ Purpose = Literal["attach_address", "list_addresses", "validator_weights", "rela
                  "enable_relayer", "disable_relayer"]
 # Admin actions are signed by an EVM wallet, never by a hotkey.
 AdminPurpose = Literal["admin_enable_relaying", "admin_disable_relaying"]
-EvmPurpose = Literal["admin_enable_relaying", "admin_disable_relaying", "evm_miner_status"]
+EvmPurpose = Literal["admin_enable_relaying", "admin_disable_relaying", "admin_view_analytics", "evm_miner_status"]
 CHALLENGE_LIFETIME_SECONDS = 300
 ZERO_ADDRESS = "0x" + "0" * 40
 

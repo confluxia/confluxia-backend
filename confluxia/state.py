@@ -248,7 +248,6 @@ class StateReader:
         moved = any(
             result[key] is not None and stored.get(hotkey) != (result[key][1] if result[key][0] else None)
             for hotkey, key in linked.items())
-        read_metagraph = metagraph_at is None or block - metagraph_at >= self.metagraph_blocks or moved
 
         def take(group):
             return {name: result[key] for name, key in group.items()}
@@ -257,6 +256,12 @@ class StateReader:
         market["miner_emission_24h_wei"] = miner_emission(
             market["alpha_out_emission_rao"], market["alpha_price_wei"], result[split])
         epoch = await self.epoch(eth, block)
+        # The chain keeps only the last epoch's incentive and emission, so each epoch's are stored once.
+        closed = epoch["last_epoch_block"]
+        record = bool(closed) and not await connection.fetchval(
+            "SELECT EXISTS (SELECT FROM epoch_neurons WHERE chain_id=$1 AND netuid=$2 AND epoch_block=$3)",
+            self.chain_id, self.netuid, closed)
+        read_metagraph = record or moved or metagraph_at is None or block - metagraph_at >= self.metagraph_blocks
         # What the subnet pays miners during one epoch. Weights pay each epoch's gas and fees out of it.
         market["miner_emission_epoch_wei"] = epoch["epoch_blocks"] and miner_emission(
             market["alpha_out_emission_rao"], market["alpha_price_wei"], result[split], epoch["epoch_blocks"])
@@ -303,6 +308,12 @@ class StateReader:
                        block_time=EXCLUDED.block_time, data=EXCLUDED.data""",
                 [(self.chain_id, name, block, block_time, json.dumps(data)) for name, data in states.items()],
             )
+            if record:
+                await connection.executemany(
+                    """INSERT INTO epoch_neurons (chain_id, netuid, epoch_block, hotkey, uid, coldkey, incentive,
+                           emission_rao, alpha_price_wei) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING""",
+                    [(self.chain_id, self.netuid, closed, n["hotkey"], n["uid"], n["coldkey"], n["incentive"], int(n["emission_rao"]),
+                      market["alpha_price_wei"]) for n in states["metagraph"]["neurons"]])
             await connection.execute("DELETE FROM operator_state WHERE chain_id=$1", self.chain_id)
             await connection.copy_records_to_table("operator_state", records=positions)
 

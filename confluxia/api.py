@@ -16,6 +16,7 @@ from .activity import activity_page
 from .config import EvmAddress, Hash, Settings
 from .db import initialize_schema
 from .miners import forget_hotkeys, registered_uids
+from .schemas import document
 from .stats import (
     AttachedAddress,
     MinerVolumeResponse,
@@ -304,4 +305,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register(app, acquire_connection, get_settings)
     from .views import register as register_views
     register_views(app, acquire_connection, get_settings)
+    from .analytics import register as register_analytics
+    register_analytics(app, acquire_connection, get_settings)
+
+    generate = app.openapi
+
+    def openapi():
+        if not app.openapi_schema:
+            document(generate())
+        return app.openapi_schema
+
+    app.openapi = openapi
     return app

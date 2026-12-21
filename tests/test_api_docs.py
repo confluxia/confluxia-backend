@@ -1,3 +1,4 @@
+import json
 import re
 import unittest
 from pathlib import Path
@@ -27,6 +28,14 @@ class ApiDocumentationTests(unittest.TestCase):
                 self.assertTrue(operation.get("summary"))
                 self.assertTrue(operation.get("description"))
         self.assertCountEqual([tag["name"] for tag in self.schema["tags"]], used)
+
+    def test_every_response_has_a_shape(self):
+        for (method, path), operation in self.operations.items():
+            with self.subTest(method=method, path=path):
+                schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+                self.assertTrue(schema, "Add the route to RESPONSES in confluxia/schemas.py")
+        for reference in re.findall(r"#/components/schemas/(\w+)", json.dumps(self.schema)):
+            self.assertIn(reference, self.schema["components"]["schemas"])
 
     def test_readme_matches_openapi_categories(self):
         readme = Path(__file__).resolve().parents[1] / "README.md"
