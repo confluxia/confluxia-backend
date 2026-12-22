@@ -10,6 +10,7 @@ from scalecodec.utils.ss58 import ss58_decode, ss58_encode
 
 EvmAddress = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{40}$")]
 Hash = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{64}$")]
+Origin = Annotated[str, Field(pattern=r"^https?://[^/\s]+$")]
 
 
 def hotkey_public_key(hotkey: str) -> bytes:
@@ -36,6 +37,8 @@ class Settings(BaseSettings):
     relay_full_stake_tao: Decimal = Field(default=Decimal(100), ge=Decimal("0.000000001"), le=10**7)
     relay_manager: EvmAddress | None = None
     rpc_url: str = "http://nginx/rpc"
+    # Browser origins, other than the site that serves the API, whose pages may call it.
+    cors_origins: frozenset[Origin] = frozenset()
 
     @field_validator("validator_hotkeys")
     @classmethod
@@ -43,6 +46,13 @@ class Settings(BaseSettings):
         for hotkey in hotkeys:
             hotkey_public_key(hotkey)
         return hotkeys
+
+
+class CorsSettings(BaseSettings):
+    """CORS_ORIGINS alone. The middleware is added when the app is made, before the other settings load."""
+    model_config = Settings.model_config
+
+    cors_origins: frozenset[Origin] = frozenset()
 
 
 class IndexerSettings(BaseSettings):

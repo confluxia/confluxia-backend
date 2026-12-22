@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 
 import asyncpg
 from fastapi import Depends, FastAPI, HTTPException, Request, Query
+from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import (
     ChallengeRequest,
@@ -13,7 +14,7 @@ from .auth import (
     issue_challenge,
 )
 from .activity import activity_page
-from .config import EvmAddress, Hash, Settings
+from .config import CorsSettings, EvmAddress, Hash, Settings
 from .db import initialize_schema
 from .miners import forget_hotkeys, registered_uids
 from .schemas import document
@@ -97,6 +98,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
 
     app = FastAPI(title="Confluxia API", version="1.0.0", lifespan=lifespan, openapi_tags=API_TAGS)
+    origins = (settings or CorsSettings()).cors_origins
+    if origins:
+        # Requests carry no cookies: a session is a bearer token, and everything else is a signature.
+        app.add_middleware(CORSMiddleware, allow_origins=sorted(origins), allow_credentials=False,
+                           allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
 
     async def acquire_connection(request: Request):
         async with request.app.state.pool.acquire() as connection:
