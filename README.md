@@ -6,11 +6,11 @@ FastAPI serves the API from PostgreSQL using `asyncpg`. An independent asynchron
 
 Run `docker compose up -d --build` from the workspace root. The root Compose file runs PostgreSQL, Subtensor, the API, indexer and nginx. The nginx image includes the compiled frontend. Open [the frontend](http://localhost/) or [API documentation](http://localhost/api/docs). Prefix the API routes below with `/api` when accessing them through nginx.
 
-The API and indexer load the same `backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet_v2 and the password file /etc/colfluxia/postgres-password must exist on this host. CHAIN_ID and NETUID select the chain and the relayer manager's subnet, and CONTRACTS_FILE must list contracts on that chain. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
+The API and indexer load the same `apps/backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet_v2 and the password file /etc/colfluxia/postgres-password must exist on this host. CHAIN_ID and NETUID select the chain and the relayer manager's subnet, and CONTRACTS_FILE must list contracts on that chain. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
 
 ## Testnet deployment
 
-Build the sibling contracts repository with `yarn hardhat build`, then run `python3 scripts/deployments.py` from this directory to regenerate the active chain-945 addresses and ABI signatures (pass `964` for mainnet). A deployment includes five TAOConfluxia pools, the ConfluxiaRelayerManager proxy, its UpgradeTimelock and the shared MiMCSponge and VerifierV2 dependencies. The manager's address is the proxy's, which upgrades keep. Update the addresses in `frontend/src/config/testnet.ts`, `miner/confluxia_cli/pools.py` and `RELAY_MANAGER` to match.
+Build the contracts in `contracts/` with `yarn hardhat build`, then run `python3 scripts/deployments.py` from `apps/backend` to regenerate the active chain-945 addresses and ABI signatures (pass `964` for mainnet). A deployment includes five TAOConfluxia pools, the ConfluxiaRelayerManager proxy, its UpgradeTimelock and the shared MiMCSponge and VerifierV2 dependencies. The manager's address is the proxy's, which upgrades keep. Update the addresses in `apps/frontend/src/config/testnet.ts`, `bittensor/miner/confluxia_cli/pools.py` and `RELAY_MANAGER` to match.
 
 After an upgrade of the manager, run the script again so that new functions and events are decoded, then rebuild the backend. The contract list stays the same, so no reindex is needed. Upgrades appear in `GET /v1/events` as `Upgraded` from the proxy and as `CallScheduled`, `CallExecuted` or `Cancelled` from the timelock.
 
@@ -203,6 +203,8 @@ Public relayers use `relay_poll` with a linked operator wallet. Private relayers
 
 The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. Chain incentive and alpha are recorded by the indexer from the time it runs this version. A null value was never recorded.
 
+The indexer stores the alpha price of every block. An epoch's alpha price is the average over its blocks. It values staked alpha and the miner emission in the epoch's reward inputs. After a restart the indexer can fill in the last 250 blocks only, because the node keeps no older state. An epoch with missing blocks averages the ones that were stored.
+
 Request a challenge with the `evm_address` of a relayer manager admin (`DEFAULT_ADMIN_ROLE`) and the intended change. Sign the returned message with that wallet using `personal_sign`. Submit the matching change with `challenge_id` and `evm_signature`. The challenge binds the validator hotkey and action, reward percentage, switch state or mode and private address.
 
 - Validator changes update the database allowlist immediately. Environment-configured hotkeys stay authorized until the environment changes.
@@ -233,7 +235,7 @@ The relay reward defaults to 120% of eligible gas costs at a stake of 100 TAO or
 
 Each miner's weight is its share of the capped fee pool divided by the epoch's miner emission. The subnet owner receives the remaining weight. The miner reports from `POST /v1/miner/status` and `POST /v1/miner/evm/status` also show scores for the epoch in progress, starting after the last epoch block.
 
-The latest epoch endpoints can return 503 if the index is behind or the epoch, owner or miner emission cannot be read. The [validator](../validator/README.md) commits the weights.
+The latest epoch endpoints can return 503 if the index is behind or the epoch, owner or miner emission cannot be read. The [validator](../../bittensor/validator/README.md) commits the weights.
 
 ## Verify
 

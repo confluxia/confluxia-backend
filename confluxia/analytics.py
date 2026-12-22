@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, Query
 
 from .auth import consume_admin_challenge, is_chain_admin, issue_admin_challenge
 from .scoring import allocate, fee_pot, payouts, score
-from .views import EvmQuery, EvmSigned, load_state
+from .views import average_price, EvmQuery, EvmSigned, load_state
 
 PURPOSE = "admin_view_analytics"
 SESSION_HOURS = 12
@@ -80,6 +80,10 @@ async def report(db, cfg, count: int) -> dict:
         return {r["epoch_block"]: json.loads(r["data"]) for r in rows}
 
     inputs, weighed = await stored("epoch_inputs"), await stored("epoch_weights")
+    averages = {}
+    for block in blocks:
+        if block <= anchor:
+            averages[block] = await average_price(db, cfg, block - length, block)
     neurons = defaultdict(dict)
     for row in await db.fetch(
             "SELECT * FROM epoch_neurons WHERE chain_id=$1 AND netuid=$2 AND epoch_block > $3", *key, floor):
@@ -131,11 +135,18 @@ async def report(db, cfg, count: int) -> dict:
         earned = miner_alpha(chain, pool)
         hotkeys = set(owners.values()) | set(volume) | set(scores or {}) | set(weights or {})
         hotkeys |= {h for h, n in chain.items() if n["incentive"]}
+        # The price the epoch was scored with. An epoch that nobody scored shows the average it would be scored with.
+        average, priced = averages.get(block, (0, 0))
+        if used:
+            market_price, price_block = used["alpha_price_wei"], used.get("alpha_price_block")
+            priced = used.get("alpha_price_blocks") or 0
+        else:
+            market_price, price_block = (str(average), block) if priced else (None, None)
         miners = []
         for hotkey in sorted(hotkeys):
             row = (scores or {}).get(hotkey, {})
             neuron = chain.get(hotkey)
-            price = neuron and neuron["alpha_price_wei"]
+            price = market_price or (neuron and neuron["alpha_price_wei"])
 
             def scored(field):
                 return None if scores is None else str(row.get(field, 0))
@@ -161,9 +172,9 @@ async def report(db, cfg, count: int) -> dict:
             "start_block": block - length + 1, "end_time": times.get(block),
             "partial": first is not None and block - length + 1 < first,
             "protocol_fees_wei": None if pot is None else str(int(pot)),
-            # The price that valued stake when this epoch was scored, and the block it was read at.
-            "alpha_price_wei": used["alpha_price_wei"] if used else None,
-            "alpha_price_block": used.get("alpha_price_block") if used else None,
+            # An average over `alpha_price_blocks` blocks up to `alpha_price_block`. Zero blocks means that epochs
+            # stored before averaging read the price at that one block.
+            "alpha_price_wei": market_price, "alpha_price_block": price_block, "alpha_price_blocks": priced,
             "miner_share": share, "miner_alpha_rao": None if pool is None else str(pool),
             **{k: str(v) for k, v in total.items()}, "miners": miners,
         })

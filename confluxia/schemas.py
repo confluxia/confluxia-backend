@@ -363,6 +363,7 @@ class RelayTransaction(Shape):
 class EpochInputs(EpochHeader):
     # Missing from inputs that were stored before the block was recorded.
     alpha_price_block: int | None = None
+    alpha_price_blocks: int | None = None
     alpha_price_wei: str
     fee_percent: int
     relay_percent: int
@@ -568,6 +569,7 @@ class AnalyticsEpoch(Shape):
     protocol_fees_wei: str | None
     alpha_price_wei: str | None
     alpha_price_block: int | None
+    alpha_price_blocks: int
     miner_share: float | None
     miner_alpha_rao: str | None
     deposit_wei: str

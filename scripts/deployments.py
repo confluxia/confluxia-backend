@@ -54,7 +54,7 @@ def signatures(artifacts):
 def main():
     chain = sys.argv[1] if len(sys.argv) > 1 else '945'
     output = {'945': 'testnet', '964': 'mainnet'}[chain]
-    contracts = Path('../contracts')
+    contracts = Path('../../contracts')
     root = contracts / 'ignition/deployments' / ('chain-' + chain)
     target = Path('confluxia/signatures.json')
     # Keep known signatures: the contracts in use can be older than the build.

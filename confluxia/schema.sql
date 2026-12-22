@@ -269,3 +269,12 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     evm_address text NOT NULL,
     expires_at timestamptz NOT NULL
 );
+
+-- The subnet's alpha price at every block. An epoch is priced at the average over its blocks.
+CREATE TABLE IF NOT EXISTS block_prices (
+    chain_id BIGINT NOT NULL,
+    netuid INTEGER NOT NULL,
+    block_number BIGINT NOT NULL,
+    alpha_price_wei NUMERIC(78,0) NOT NULL,
+    PRIMARY KEY (chain_id, netuid, block_number)
+);

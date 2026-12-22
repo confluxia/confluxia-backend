@@ -17,6 +17,8 @@ from .miners import forget_hotkeys, registered_uids
 
 logger = logging.getLogger(__name__)
 BATCH = 500
+# The node keeps the state of the last 256 blocks, so older prices cannot be read any more.
+PRICE_BACKFILL = 250
 
 
 def precompile(index):
@@ -110,10 +112,11 @@ class Calls:
     def __init__(self):
         self.items = []
 
-    def add(self, target, signature, *args, optional=False):
+    def add(self, target, signature, *args, optional=False, block=None):
+        """`block` reads this one call at another block than the rest."""
         end = signature.index(")") + 1
         method, returns = signature[:end], signature[end + 1:-1].split(",")
-        self.items.append((target, method, args, returns, optional))
+        self.items.append((target, method, args, returns, optional, block))
         return len(self.items) - 1
 
     def group(self, target, fields, *args, optional=False):
@@ -124,12 +127,12 @@ class Calls:
         for offset in range(0, len(self.items), BATCH):
             items = self.items[offset:offset + BATCH]
             replies = await request(eth.w3.provider.make_batch_request, [
-                ("eth_call", [{"to": to_checksum_address(target), "data": "0x" + calldata(method, *args).hex()}, hex(block)])
-                for target, method, args, _, _ in items
+                ("eth_call", [{"to": to_checksum_address(target), "data": "0x" + calldata(method, *args).hex()}, hex(at or block)])
+                for target, method, args, _, _, at in items
             ])
             if not isinstance(replies, list) or len(replies) != len(items):
                 raise CallFailed(f"Batch request failed: {str(replies)[:200]}")
-            for (target, method, _, returns, optional), reply in zip(items, replies, strict=True):
+            for (target, method, _, returns, optional, _), reply in zip(items, replies, strict=True):
                 raw = reply.get("result")
                 if raw in (None, "0x"):
                     if not optional:
@@ -232,6 +235,14 @@ class StateReader:
                         NEURON, "getUid(uint16,bytes32)(bool,uint16)", self.netuid, hotkey_public_key(row["hotkey"]))
                 operator_calls.append((row["operator"], position))
 
+        # One price for each block since the last one stored, so that none is skipped between two refreshes.
+        priced = await connection.fetchval(
+            "SELECT max(block_number) FROM block_prices WHERE chain_id=$1 AND netuid=$2", self.chain_id, self.netuid)
+        history = {
+            number: calls.add(ALPHA, PRICE_FIELDS["alpha_price_wei"], self.netuid, optional=True, block=number)
+            for number in range(max(1, block - PRICE_BACKFILL + 1, (priced or 0) + 1), block + 1)
+        }
+
         metagraph_at = await connection.fetchval(
             "SELECT block_number FROM chain_state WHERE chain_id=$1 AND name='metagraph'", self.chain_id)
         uid_count = calls.add(METAGRAPH, "getUidCount(uint16)(uint16)", self.netuid)
@@ -302,6 +313,9 @@ class StateReader:
                 # Only hotkeys that were registered until now. One may link a wallet before it registers.
                 if current and gone:
                     await forget_hotkeys(connection, self.chain_id, list(gone))
+            await connection.executemany(
+                "INSERT INTO block_prices VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                [(self.chain_id, self.netuid, number, result[key]) for number, key in history.items() if result[key]])
             await connection.executemany(
                 """INSERT INTO chain_state (chain_id, name, block_number, block_time, data) VALUES ($1,$2,$3,$4,$5)
                    ON CONFLICT (chain_id, name) DO UPDATE SET block_number=EXCLUDED.block_number,

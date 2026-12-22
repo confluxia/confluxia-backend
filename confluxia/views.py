@@ -57,6 +57,15 @@ async def scores_at(db, cfg, market, block, start_block) -> dict[str, dict]:
         db, cfg, pool_addresses(cfg), manager["address"], int(market["alpha_price_wei"] or 0), block, start_block)
 
 
+async def average_price(db, cfg, after: int, until: int) -> tuple[int, int]:
+    """Average alpha price over the blocks after `after` up to `until`, and how many of them have a price."""
+    row = await db.fetchrow(
+        """SELECT trunc(avg(alpha_price_wei)) AS price, count(*) AS blocks FROM block_prices
+           WHERE chain_id=$1 AND netuid=$2 AND block_number > $3 AND block_number <= $4""",
+        cfg.chain_id, cfg.netuid, after, until)
+    return int(row["price"] or 0), row["blocks"]
+
+
 async def epoch_inputs(db, cfg) -> dict:
     """The inputs of the latest finished epoch's rewards.
 
@@ -81,11 +90,16 @@ async def epoch_inputs(db, cfg) -> dict:
             if owner not in registered:
                 raise HTTPException(503, "The subnet owner hotkey is not registered")
             manager = await load_state(db, cfg.chain_id, "manager", fresh=True)
-            inputs = await collect_inputs(db, cfg, pool_addresses(cfg), manager["address"],
-                                          int(market["alpha_price_wei"] or 0), epoch, epoch - length)
+            spot = int(market["alpha_price_wei"] or 0)
+            average, priced = await average_price(db, cfg, epoch - length, epoch)
+            price, price_block = (average, epoch) if priced else (spot, market["block_number"])
+            if priced and spot:
+                # The indexer values the emission at the current price.
+                budget = int(budget) * price // spot
+            inputs = await collect_inputs(db, cfg, pool_addresses(cfg), manager["address"], price, epoch, epoch - length)
         data = json.dumps({
             "chain_id": cfg.chain_id, "netuid": cfg.netuid, "epoch_block": epoch, "epoch_blocks": length,
-            "epoch_number": epoch // length, "alpha_price_block": market["block_number"], "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
+            "epoch_number": epoch // length, "alpha_price_block": price_block, "alpha_price_blocks": priced, "owner_hotkey": owner, "miner_emission_epoch_wei": str(budget),
             "registered": registered, **inputs,
         })
         await db.execute("INSERT INTO epoch_inputs VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", *key, data)

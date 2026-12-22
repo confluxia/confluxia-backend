@@ -284,8 +284,10 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((miner["coldkey"][0], miner["evm_addresses"]), ("5", [self.operator]))
             miner = next(m for m in earlier["miners"] if m["hotkey"] == self.miner.hotkey)
             self.assertEqual(miner["deposit_pools"], {POOL: "20"})
-            # Not scored yet, so no price. Scoring stores the price with its block.
-            self.assertEqual((last["alpha_price_wei"], last["alpha_price_block"]), (None, None))
+            # Not scored yet: the average of the prices stored so far. The indexer read blocks 1 and 2 here.
+            self.assertEqual((last["alpha_price_wei"], last["alpha_price_blocks"]), (None, 0))
+            self.assertEqual((earlier["alpha_price_wei"], earlier["alpha_price_block"], earlier["alpha_price_blocks"]),
+                             (str(10**15), 5, 2))
             await self.db.execute("INSERT INTO epoch_inputs VALUES ($1, $2, 20, $3)", CHAIN, NETUID, json.dumps({
                 "links": {}, "traffic": [], "fees": [], "relays": [], "protocol_fees": [], "registered": [],
                 "owner_hotkey": self.validator.hotkey, "miner_emission_epoch_wei": "1", "alpha_price_wei": "123",
@@ -511,7 +513,7 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post("/v1/rewards/epoch?epoch_block=1", json=proof).status_code, 404)
         self.assertEqual({k: str(v["owed_wei"]) for k, v in score(inputs).items()},
                          {row["hotkey"]: row["owed_wei"] for row in first["scores"]})
-        copy = Path(__file__).parents[2] / "validator" / "confluxia_validator" / "scoring.py"
+        copy = Path(__file__).parents[3] / "bittensor" / "validator" / "confluxia_validator" / "scoring.py"
         if copy.is_file():
             self.assertEqual(copy.read_text(), Path(scoring.__file__).read_text())
         # A finished epoch never changes, even if prices do. The next one is calculated again.
@@ -522,6 +524,26 @@ class StateTest(unittest.IsolatedAsyncioTestCase):
         await self.pay(40, ADMIN, 0)
         later = (await weights(Node(cheap, epoch=40, owner=owner), 41)).json()
         self.assertEqual([(r["hotkey"], r["weight"]) for r in later["weights"]], [(self.miner.hotkey, 1)])
+
+    async def test_epoch_price_is_the_average_of_its_blocks(self):
+        owner = hotkey_public_key(self.validator.hotkey)
+        await self.pay(20, ADMIN, 0)
+        node = Node(self.answers, owner=owner)
+        # Each block has its own price: the block number in units of 10**14 wei.
+        plain = node.answer
+        price = keccak(text="getAlphaPrice(uint16)")[:4].hex()
+        node.answer = lambda data, block: (
+            {"result": "0x" + encode(["uint256"], [int(block, 16) * 10**14]).hex()}
+            if data.startswith(price) else plain(data, block))
+        await self.refresh(node, 12)
+        await self.refresh(node, 30)  # Every block since the last refresh is read, not only this one.
+        self.assertEqual(await self.db.fetchval("SELECT count(*) FROM block_prices"), 30)
+        with self.client(validator_hotkeys={self.validator.hotkey}) as client:
+            inputs = client.post("/v1/rewards/epoch", json=self.validator.proof(client, "validator_weights")).json()
+        # Blocks 6 to 20 average 13. The emission is valued at that price instead of the current 30.
+        self.assertEqual((inputs["alpha_price_wei"], inputs["alpha_price_block"], inputs["alpha_price_blocks"]),
+                         (str(13 * 10**14), 20, 15))
+        self.assertAlmostEqual(int(inputs["miner_emission_epoch_wei"]) / 10**18, 15 * 13 * 10**-4 / 2)
 
     def test_allocation(self):
         registered = {"owner", "a", "b"}
