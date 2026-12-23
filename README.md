@@ -6,11 +6,24 @@ FastAPI serves the API from PostgreSQL using `asyncpg`. An independent asynchron
 
 Run `docker compose up -d --build` from the workspace root. The root Compose file runs PostgreSQL, Subtensor, the API, indexer and nginx. The nginx image includes the compiled frontend. Open [the frontend](http://localhost/) or [API documentation](http://localhost/api/docs). Prefix the API routes below with `/api` when accessing them through nginx.
 
-The API and indexer load the same `apps/backend/.env`. Preserve the existing password in DATABASE_URL. Both use the Docker hostname postgres, the application user confluxia and database confluxia. The PostgreSQL bootstrap database colfluxia is separate. The existing external volumes colfluxia_postgres and colfluxia_testnet_v2 and the password file /etc/colfluxia/postgres-password must exist on this host. CHAIN_ID and NETUID select the chain and the relayer manager's subnet, and CONTRACTS_FILE must list contracts on that chain. Set AUTH_AUDIENCE to the browser origin and VALIDATOR_HOTKEYS to the JSON array of authorized hotkeys.
+The API and indexer load the same `apps/backend/.env`. Copy [.env.example](.env.example) to start. Preserve the existing password in `DATABASE_URL`. Both use the Docker hostname `postgres`, the application user `confluxia` and the database `confluxia`. The PostgreSQL bootstrap database `colfluxia` is separate. The external Docker volumes and the password file `/etc/colfluxia/postgres-password` that [infrastructure/compose.yaml](../../infrastructure/compose.yaml) names must exist on the host.
+
+| Setting | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection |
+| `RPC_URL` | Bittensor node, Ethereum and Substrate RPC. Defaults to `http://nginx/rpc`. |
+| `CHAIN_ID`, `NETUID` | The chain, and the relayer manager's subnet. Default `945` and `727`. |
+| `CONTRACTS_FILE` | Contracts to index. They must be on that chain. |
+| `AUTH_AUDIENCE` | The public origin of this API, such as `https://app.confluxia.io`. Every signed message names it, so clients must use the same origin. |
+| `CORS_ORIGINS` | JSON array of other sites whose pages may call the API, such as `["https://staging.example.com"]`. Empty by default: only the site that serves the API. |
+| `VALIDATOR_HOTKEYS`, `VALIDATOR_PERMIT_ACCESS` | Who may fetch epoch inputs. See [Validator epochs](#validator-epochs). |
+| `FEE_REWARD_PERCENT`, `RELAY_REWARD_PERCENT`, `RELAY_FULL_STAKE_TAO` | Reward settings. See [Rewards](#rewards). |
+| `RELAY_MANAGER` | Relayer manager address. Relays stay disabled while it is unset. |
+| `CONFIRMATIONS`, `BATCH_SIZE`, `RPC_CONCURRENCY`, `RPC_RATE`, `POLL_SECONDS`, `METAGRAPH_BLOCKS` | Indexer pacing |
 
 ## Testnet deployment
 
-Build the contracts in `contracts/` with `yarn hardhat build`, then run `python3 scripts/deployments.py` from `apps/backend` to regenerate the active chain-945 addresses and ABI signatures (pass `964` for mainnet). A deployment includes five TAOConfluxia pools, the ConfluxiaRelayerManager proxy, its UpgradeTimelock and the shared MiMCSponge and VerifierV2 dependencies. The manager's address is the proxy's, which upgrades keep. Update the addresses in `apps/frontend/src/config/testnet.ts`, `bittensor/miner/confluxia_cli/pools.py` and `RELAY_MANAGER` to match.
+Build the contracts in `contracts/` with `yarn hardhat build`, then run `python3 scripts/deployments.py` from `apps/backend` to regenerate the active chain-945 addresses and ABI signatures (pass `964` for mainnet). A deployment includes five TAOConfluxia pools, the ConfluxiaRelayerManager proxy, its UpgradeTimelock and the shared MiMCSponge hasher and Groth16 verifier. The manager's address is the proxy's, which upgrades keep. Update the addresses in `apps/frontend/src/config/testnet.ts`, `bittensor/miner/confluxia_cli/pools.py` and `RELAY_MANAGER` to match.
 
 After an upgrade of the manager, run the script again so that new functions and events are decoded, then rebuild the backend. The contract list stays the same, so no reindex is needed. Upgrades appear in `GET /v1/events` as `Upgraded` from the proxy and as `CallScheduled`, `CallExecuted` or `Cancelled` from the timelock.
 
@@ -65,6 +78,7 @@ Combine these optional filters on `GET /v1/activity`. Address comparisons ignore
 | `pool` | Pool contract address. Includes direct calls, deployments and events emitted by the pool. |
 | `recipient` | The withdrawal destination. Supplying it alone implies `method=withdraw`. Combining it with another method returns HTTP 422. |
 | `block_number` | An exact nonnegative block height. |
+| `tx_hash` | An exact transaction hash, `0x` followed by 64 hex digits. |
 
 For example, `GET /v1/activity?method=withdraw&recipient=0x1111111111111111111111111111111111111111&block_number=8658968` returns withdrawals addressed to that wallet in the specified block. Direct calls include reverted attempts, so check `successful` before counting transfers. For indirect calls, the pool and recipient must match the same withdrawal event.
 
@@ -201,7 +215,7 @@ Public relayers use `relay_poll` with a linked operator wallet. Private relayers
 | `POST /v1/admin/analytics/report` | Admin session | Read miner analytics by epoch |
 | `POST /v1/admin/analytics/logout` | Admin session | End the session |
 
-The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. Chain incentive and alpha are recorded by the indexer from the time it runs this version. A null value was never recorded.
+The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. The chain keeps only the last epoch's incentive and emission, so the indexer stores them once per epoch while it runs. A null value was never recorded. A neuron without dividends is shown with its whole emission as alpha earned, so in an epoch without valid weights that is its stake share, not a reward. See [Weights expire](../../docs/rewards.md#weights-expire).
 
 The indexer stores the alpha price of every block. An epoch's alpha price is the average over its blocks. It values staked alpha and the miner emission in the epoch's reward inputs. After a restart the indexer can fill in the last 250 blocks only, because the node keeps no older state. An epoch with missing blocks averages the ones that were stored.
 
@@ -221,25 +235,26 @@ Each successful deposit and withdrawal contributes its pool's gross denomination
 
 ## Rewards
 
-`POST /v1/validators/weights` returns weights for the latest finished epoch. They are calculated once per epoch and stored in `epoch_weights`, so every validator gets the same ones. An epoch lasts `Tempo` blocks (360 on SN727). The window is the blocks after the previous epoch's block, up to the epoch's block. The validator input endpoint includes wallet links and transactions. An authorized validator can recalculate the result with `confluxia-validator --check`. The backend and validator use matching copies of `scoring.py`.
+The whole mechanism, with an example, is in [docs/rewards.md](../../docs/rewards.md). This section covers the backend's part.
 
-Each miner’s score (`owed_wei`) is the sum of three components.
+The formula is in [scoring.py](confluxia/scoring.py). The validator carries an identical copy. [rewards.py](confluxia/rewards.py) selects an epoch's transactions, and `epoch_inputs` in [views.py](confluxia/views.py) adds the epoch, its alpha price, the miner emission and the registered hotkeys. An epoch lasts `Tempo` blocks (360 on SN727). It covers the blocks after the previous epoch block, up to and including its own.
 
-- **Gas reward** covers the full recorded gas cost of eligible direct pool deposits and withdrawals sent by linked wallets.
-- **Fee reward** equals the protocol fees on withdrawals to linked wallets multiplied by `fee_reward_percent / 100`. The default is `FEE_REWARD_PERCENT` (150).
-- **Relay reward** equals `gas of finalized relays * RELAY_REWARD_PERCENT / 100 * min(1, stake / RELAY_FULL_STAKE_TAO)`. Stake is valued at the current spot price. Frozen, paused or unregistered operators and relays to the miner’s own linked wallets earn nothing.
+- **Score** (`owed_wei`) adds up three parts:
+  - the gas of successful direct pool deposits and withdrawals sent by linked wallets,
+  - the protocol fee of successful withdrawals to linked wallets × the fee reward rate (`FEE_REWARD_PERCENT`, 150 by default; an admin can set 100 to 200),
+  - the gas of finalized public relays × `RELAY_REWARD_PERCENT` / 100 × min(1, stake value / `RELAY_FULL_STAKE_TAO`).
+- **Stake value** is the operator's staked alpha at the epoch's average alpha price.
+- **No relay reward** goes to operators that are frozen, unregistered or paused by the backend. Relays to the miner's own linked wallets, private relayer jobs and the gas of native Substrate calls are left out.
+- **Payout pool**: all protocol fees of the epoch, from every user, but no more than the epoch's miner emission at the epoch's average alpha price. Registered miners with a score share it in proportion to their scores. Nothing carries over to the next epoch.
+- **Weights**: a miner's payout divided by the miner emission. The subnet owner's hotkey gets the rest.
 
-Registered miners share the protocol fees collected from all users during the epoch in proportion to their scores, capped at the miner emission. Fees from epochs without scoring miners do not carry over.
+The inputs of each finished epoch are collected once, when they are first requested, and stored in `epoch_inputs`. `POST /v1/rewards/epoch` returns them, and the [validator](../../bittensor/validator/README.md) calculates its weights from them. `POST /v1/validators/weights` returns the weights the backend calculates from the same inputs, stored in `epoch_weights`. Both can return 503 while the index is behind, or when the epoch, owner or miner emission cannot be read.
 
-The relay reward defaults to 120% of eligible gas costs at a stake of 100 TAO or more. Private relayer jobs earn no relay reward. Relay fees paid to another miner and unmeasured gas for native EVM calls are excluded from the score.
-
-Each miner's weight is its share of the capped fee pool divided by the epoch's miner emission. The subnet owner receives the remaining weight. The miner reports from `POST /v1/miner/status` and `POST /v1/miner/evm/status` also show scores for the epoch in progress, starting after the last epoch block.
-
-The latest epoch endpoints can return 503 if the index is behind or the epoch, owner or miner emission cannot be read. The [validator](../../bittensor/validator/README.md) commits the weights.
+The miner reports from `POST /v1/miner/status` and `POST /v1/miner/evm/status` also show the score of the epoch in progress, counted from the block after the last epoch block.
 
 ## Verify
 
-The API documentation tests check that every endpoint has one category and that the README matches OpenAPI. They run without a database. The integration suite exercises indexing, reorg recovery, signed requests, and wallet privacy against PostgreSQL with a simulated EVM. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database whose user can create schemas, then run from `backend/`.
+The API documentation tests check that every endpoint has one category and that the README matches OpenAPI. They run without a database. The integration suite exercises indexing, reorg recovery, signed requests, and wallet privacy against PostgreSQL with a simulated EVM. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database whose user can create schemas, then run from `apps/backend`.
 
 ```sh
 python -m pip install -r requirements.txt httpx
