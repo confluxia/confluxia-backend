@@ -6,7 +6,7 @@ FastAPI serves the API from PostgreSQL using `asyncpg`. An independent asynchron
 
 Run `docker compose up -d --build` from the workspace root. The root Compose file runs PostgreSQL, Subtensor, the API, indexer and nginx. The nginx image includes the compiled frontend. Open [the frontend](http://localhost/) or [API documentation](http://localhost/api/docs). Prefix the API routes below with `/api` when accessing them through nginx.
 
-The API and indexer load the same `apps/backend/.env`. Copy [.env.example](.env.example) to start. Preserve the existing password in `DATABASE_URL`. Both use the Docker hostname `postgres`, the application user `confluxia` and the database `confluxia`. The PostgreSQL bootstrap database `colfluxia` is separate. The external Docker volumes and the password file `/etc/colfluxia/postgres-password` that [infrastructure/compose.yaml](../../infrastructure/compose.yaml) names must exist on the host.
+The API and indexer load the same `apps/backend/.env`. Copy [.env.example](.env.example) to start. Preserve the existing password in `DATABASE_URL`. Both use the Docker hostname `postgres`, the application user `confluxia` and the database `confluxia`. The PostgreSQL bootstrap database `colfluxia` is separate. The external Docker volumes and the password file `/etc/colfluxia/postgres-password` that [infrastructure/compose.yaml](https://github.com/confluxia/confluxia-mono/blob/main/infrastructure/compose.yaml) names must exist on the host.
 
 | Setting | Purpose |
 | --- | --- |
@@ -162,7 +162,7 @@ The service supports Bittensor format-42 SS58 hotkeys and EVM accounts that can 
 
 A miner can link multiple EVM wallets. Each wallet can belong to one hotkey per chain. When a hotkey leaves the subnet, the indexer deletes its wallet links, web sessions and relayer switch. Indexed transactions and past rewards stay. A wallet linked to an unregistered hotkey can be moved to another hotkey by linking it again.
 
-Public relaying is opt-in per hotkey. Enable it before polling or accepting jobs. Disabling it stops new assignments immediately. Already accepted jobs can still settle and earn rewards. See the [relayer guide](../relayer/README.md).
+Public relaying is opt-in per hotkey. Enable it before polling or accepting jobs. Disabling it stops new assignments immediately. Already accepted jobs can still settle and earn rewards. See the [relayer guide](https://github.com/confluxia/confluxia-relayer/blob/main/README.md).
 
 ### Miner wallet sessions
 
@@ -215,7 +215,7 @@ Public relayers use `relay_poll` with a linked operator wallet. Private relayers
 | `POST /v1/admin/analytics/report` | Admin session | Read miner analytics by epoch |
 | `POST /v1/admin/analytics/logout` | Admin session | End the session |
 
-The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. The chain keeps only the last epoch's incentive and emission, so the indexer stores them once per epoch while it runs. A null value was never recorded. A neuron without dividends is shown with its whole emission as alpha earned, so in an epoch without valid weights that is its stake share, not a reward. See [Weights expire](../../docs/rewards.md#weights-expire).
+The analytics report lists volume, scores, payouts, weights and alpha per miner and epoch. The chain keeps only the last epoch's incentive and emission, so the indexer stores them once per epoch while it runs. A null value was never recorded. A neuron without dividends is shown with its whole emission as alpha earned, so in an epoch without valid weights that is its stake share, not a reward. See [Weights expire](https://github.com/confluxia/confluxia-mono/blob/main/docs/rewards.md#weights-expire).
 
 The indexer stores the alpha price of every block. An epoch's alpha price is the average over its blocks. It values staked alpha and the miner emission in the epoch's reward inputs. After a restart the indexer can fill in the last 250 blocks only, because the node keeps no older state. An epoch with missing blocks averages the ones that were stored.
 
@@ -235,7 +235,7 @@ Each successful deposit and withdrawal contributes its pool's gross denomination
 
 ## Rewards
 
-The whole mechanism, with an example, is in [docs/rewards.md](../../docs/rewards.md). This section covers the backend's part.
+The whole mechanism, with an example, is in [docs/rewards.md](https://github.com/confluxia/confluxia-mono/blob/main/docs/rewards.md). This section covers the backend's part.
 
 The formula is in [scoring.py](confluxia/scoring.py). The validator carries an identical copy. [rewards.py](confluxia/rewards.py) selects an epoch's transactions, and `epoch_inputs` in [views.py](confluxia/views.py) adds the epoch, its alpha price, the miner emission and the registered hotkeys. An epoch lasts `Tempo` blocks (360 on SN727). It covers the blocks after the previous epoch block, up to and including its own.
 
@@ -248,7 +248,7 @@ The formula is in [scoring.py](confluxia/scoring.py). The validator carries an i
 - **Payout pool**: all protocol fees of the epoch, from every user, but no more than the epoch's miner emission at the epoch's average alpha price. Registered miners with a score share it in proportion to their scores. Nothing carries over to the next epoch.
 - **Weights**: a miner's payout divided by the miner emission. The subnet owner's hotkey gets the rest.
 
-The inputs of each finished epoch are collected once, when they are first requested, and stored in `epoch_inputs`. `POST /v1/rewards/epoch` returns them, and the [validator](../../bittensor/validator/README.md) calculates its weights from them. `POST /v1/validators/weights` returns the weights the backend calculates from the same inputs, stored in `epoch_weights`. Both can return 503 while the index is behind, or when the epoch, owner or miner emission cannot be read.
+The inputs of each finished epoch are collected once, when they are first requested, and stored in `epoch_inputs`. `POST /v1/rewards/epoch` returns them, and the [validator](https://github.com/confluxia/confluxia-validator/blob/main/README.md) calculates its weights from them. `POST /v1/validators/weights` returns the weights the backend calculates from the same inputs, stored in `epoch_weights`. Both can return 503 while the index is behind, or when the epoch, owner or miner emission cannot be read.
 
 The miner reports from `POST /v1/miner/status` and `POST /v1/miner/evm/status` also show the score of the epoch in progress, counted from the block after the last epoch block.
 
